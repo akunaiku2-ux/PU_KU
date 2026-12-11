@@ -1,0 +1,6 @@
+{
+  "name": "RAMA Unimal",
+  "description": "Aplikasi Android native repositori karya ilmiah Universitas Malikussaleh (RAMA UNIMAL) dengan pembaca PDF offline, sitasi 1-klik, dan pemantau status unggah mandiri.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

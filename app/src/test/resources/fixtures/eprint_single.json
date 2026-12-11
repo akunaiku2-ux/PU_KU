@@ -1,0 +1,66 @@
+{
+  "eprintid": 99001,
+  "uri": "https://rama.unimal.ac.id/id/eprint/99001/",
+  "type": "thesis",
+  "thesis_type": "S1 thesis",
+  "title": "Implementasi Sistem Informasi Akademik Terpadu Menggunakan Arsitektur Native Mobile",
+  "abstract": "Penelitian ini merancang dan mengevaluasi arsitektur aplikasi seluler native untuk pengindeksan repositori ilmiah perguruan tinggi secara efisien.",
+  "date": "2026-06-15",
+  "keywords": "Arsitektur Mobile, Repositori Ilmiah, Kinerja Jaringan",
+  "department": "KODEPRODI55201#Teknik_Informatika",
+  "divisions": [
+    "FT",
+    "Informatika"
+  ],
+  "subjects": [
+    "QA75 Electronic computers. Computer science"
+  ],
+  "datestamp": "2026-06-20 08:15:00",
+  "lastmod": "2026-06-21 10:00:00",
+  "creators": [
+    {
+      "name": {
+        "given": "Budi",
+        "family": "Santoso"
+      }
+    }
+  ],
+  "contributors": [
+    {
+      "name": {
+        "given": "Dr. Ahmad",
+        "family": "Fauzi"
+      }
+    }
+  ],
+  "documents": [
+    {
+      "docid": 101,
+      "pos": 1,
+      "security": "public",
+      "main": "01-Cover-dan-Abstrak.pdf",
+      "files": [
+        {
+          "filename": "01-Cover-dan-Abstrak.pdf",
+          "filesize": 245760,
+          "mime_type": "application/pdf",
+          "uri": "https://rama.unimal.ac.id/id/eprint/99001/1/01-Cover-dan-Abstrak.pdf"
+        }
+      ]
+    },
+    {
+      "docid": 102,
+      "pos": 2,
+      "security": "validuser",
+      "main": "02-Full-text.pdf",
+      "files": [
+        {
+          "filename": "02-Full-text.pdf",
+          "filesize": 3145728,
+          "mime_type": "application/pdf",
+          "uri": "https://rama.unimal.ac.id/id/eprint/99001/2/02-Full-text.pdf"
+        }
+      ]
+    }
+  ]
+}

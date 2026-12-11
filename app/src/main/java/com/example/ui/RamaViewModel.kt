@@ -1,0 +1,839 @@
+package com.example.ui
+
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.designsystem.ThemeMode
+import com.example.data.auth.AuthState
+import com.example.data.local.BookmarkEntity
+import com.example.data.local.DownloadedPdfEntity
+import com.example.data.local.PdfStorageManager
+import com.example.data.local.ReadHistoryEntity
+import com.example.data.local.SearchHistoryEntity
+import com.example.data.local.SettingsStore
+import com.example.data.local.UserSettings
+import com.example.data.remote.AuthRequiredException
+import com.example.data.remote.DownloadProgress
+import com.example.data.repository.RamaRepository
+import com.example.domain.model.AuthorEntry
+import com.example.domain.model.DepositItem
+import com.example.domain.model.DivisionNode
+import com.example.domain.model.DocSecurity
+import com.example.domain.model.EprintDocument
+import com.example.domain.model.EprintItem
+import com.example.domain.model.EprintSummary
+import com.example.domain.model.FacultyGroup
+import com.example.domain.model.ProgramCatalog
+import com.example.domain.model.SearchQuery
+import com.example.domain.model.SearchResultPage
+import com.example.domain.model.StatAuthorEntry
+import com.example.domain.model.StatEprintEntry
+import com.example.domain.model.SubjectNode
+import com.example.domain.model.UserProfile
+import com.example.domain.model.YearBucket
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import javax.inject.Inject
+
+enum class BrowsePillar(val label: String) {
+    FACULTIES("Fakultas & Prodi"),
+    YEARS("Tahun"),
+    SUBJECTS("Subjek"),
+    AUTHORS("Penulis")
+}
+
+@Immutable
+data class HomeUiState(
+    val isLoading: Boolean = true,
+    val latestItems: List<EprintItem> = emptyList(),
+    val myProgramItems: List<EprintSummary> = emptyList(),
+    val isMyProgramLoading: Boolean = false,
+    val myProgramError: Boolean = false,
+    val topDownloaded: List<StatEprintEntry> = emptyList(),
+    val topAuthors: List<StatAuthorEntry> = emptyList(),
+    val errorMessage: String? = null
+)
+
+@Immutable
+data class BrowseUiState(
+    val activePillar: BrowsePillar = BrowsePillar.FACULTIES,
+    val isSearchMode: Boolean = false,
+    val searchQuery: SearchQuery = SearchQuery(),
+    val searchResult: SearchResultPage? = null,
+    val isSearching: Boolean = false,
+    val searchError: String? = null,
+    val facultyGroups: List<FacultyGroup> = ProgramCatalog.groupedByFaculty(),
+    val years: List<YearBucket> = emptyList(),
+    val subjects: List<SubjectNode> = emptyList(),
+    val authorLetters: List<Pair<String, String>> = emptyList(),
+    val authors: List<AuthorEntry> = emptyList(),
+    val selectedAuthorLetter: String = "",
+    val drillTitle: String? = null,
+    val drillItems: List<EprintSummary> = emptyList(),
+    val drillPage: SearchResultPage? = null,
+    val activeDrillDivision: DivisionNode? = null,
+    val activeDrillDivisionYear: String = "",
+    val activeDrillSubject: SubjectNode? = null,
+    val activeDrillYear: String? = null,
+    val activeDrillAuthor: AuthorEntry? = null,
+    val isBrowseLoading: Boolean = false,
+    val browseError: String? = null
+)
+
+@Immutable
+data class DetailUiState(
+    val isLoading: Boolean = false,
+    val item: EprintItem? = null,
+    val errorMessage: String? = null,
+    val activeDownloadDocId: Int? = null,
+    val downloadProgress: DownloadProgress? = null
+)
+
+@Immutable
+data class AccountUiState(
+    val isLoggingIn: Boolean = false,
+    val loginError: String? = null,
+    val isLoadingDashboard: Boolean = false,
+    val dashboardError: String? = null,
+    val profile: UserProfile? = null,
+    val deposits: List<DepositItem> = emptyList(),
+    val tempCacheBytes: Long = 0L,
+    val offlineVaultBytes: Long = 0L
+)
+
+data class OpenPdfRequest(
+    val eprintId: Int,
+    val docId: Int,
+    val itemTitle: String,
+    val filename: String,
+    val filePath: String,
+    val isRestricted: Boolean,
+    val initialPage: Int = 0
+)
+
+private data class PendingRestrictedPdf(
+    val eprintId: Int,
+    val itemTitle: String,
+    val doc: EprintDocument,
+    val pinOffline: Boolean
+)
+
+@HiltViewModel
+class RamaViewModel @Inject constructor(
+    private val repository: RamaRepository,
+    private val settingsStore: SettingsStore,
+    private val pdfStorage: PdfStorageManager
+) : ViewModel() {
+
+    val settings: StateFlow<UserSettings> = settingsStore.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
+
+    val authState: StateFlow<AuthState> = repository.authState
+    val bookmarks: StateFlow<List<BookmarkEntity>> = repository.bookmarksFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val downloadedPdfs: StateFlow<List<DownloadedPdfEntity>> = repository.downloadedPdfsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val readHistory: StateFlow<List<ReadHistoryEntity>> = repository.readHistoryFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val searchHistory: StateFlow<List<SearchHistoryEntity>> = repository.searchHistoryFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _homeState = MutableStateFlow(HomeUiState())
+    val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+
+    private val _browseState = MutableStateFlow(BrowseUiState())
+    val browseState: StateFlow<BrowseUiState> = _browseState.asStateFlow()
+
+    private val _detailState = MutableStateFlow(DetailUiState())
+    val detailState: StateFlow<DetailUiState> = _detailState.asStateFlow()
+
+    private val _accountState = MutableStateFlow(AccountUiState())
+    val accountState: StateFlow<AccountUiState> = _accountState.asStateFlow()
+
+    private val _showLoginSheet = MutableStateFlow(false)
+    val showLoginSheet: StateFlow<Boolean> = _showLoginSheet.asStateFlow()
+
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toastEvents = _toastEvents.asSharedFlow()
+
+    private val _openPdfEvents = MutableSharedFlow<OpenPdfRequest>(extraBufferCapacity = 4)
+    val openPdfEvents = _openPdfEvents.asSharedFlow()
+
+    fun showToast(message: String) {
+        _toastEvents.tryEmit(message)
+    }
+
+    private var pendingRestrictedPdf: PendingRestrictedPdf? = null
+
+    init {
+        refreshHome()
+        refreshStorageMetrics()
+        viewModelScope.launch {
+            settingsStore.settingsFlow
+                .map { it.myDepartmentFilter }
+                .distinctUntilChanged()
+                .collect { dept ->
+                    if (dept.isNotBlank()) {
+                        loadMyProgramLatest(dept)
+                    } else {
+                        _homeState.update { it.copy(myProgramItems = emptyList(), myProgramError = false) }
+                    }
+                }
+        }
+        viewModelScope.launch {
+            authState.collect { st ->
+                if (st is AuthState.Authenticated) {
+                    loadAccountDashboard()
+                } else {
+                    _accountState.update { it.copy(profile = null, deposits = emptyList(), dashboardError = null) }
+                }
+            }
+        }
+    }
+
+    fun refreshHome(force: Boolean = false) {
+        viewModelScope.launch {
+            _homeState.update { it.copy(isLoading = true, errorMessage = null) }
+            val latestRes = repository.fetchLatestItems(forceRefresh = force)
+            latestRes.onSuccess { list ->
+                _homeState.update { it.copy(isLoading = false, latestItems = list) }
+            }.onFailure { err ->
+                _homeState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = err.message ?: "Gagal memuat koleksi terbaru dari RAMA Unimal."
+                    )
+                }
+            }
+
+            if (force) {
+                val dept = settings.value.myDepartmentFilter
+                if (dept.isNotBlank()) loadMyProgramLatest(dept)
+            }
+
+            // Load IRStats2 gracefully without blocking or showing error banners if server is slow
+            launch {
+                repository.fetchTopDownloaded().onSuccess { stats ->
+                    if (stats.isNotEmpty()) _homeState.update { it.copy(topDownloaded = stats) }
+                }
+            }
+            launch {
+                repository.fetchTopAuthors().onSuccess { authors ->
+                    if (authors.isNotEmpty()) _homeState.update { it.copy(topAuthors = authors) }
+                }
+            }
+        }
+    }
+
+    fun retryMyProgramLatest() {
+        val dept = settings.value.myDepartmentFilter
+        if (dept.isNotBlank()) loadMyProgramLatest(dept)
+    }
+
+    private fun loadMyProgramLatest(departmentFilter: String) {
+        viewModelScope.launch {
+            _homeState.update { it.copy(isMyProgramLoading = true, myProgramError = false) }
+            repository.search(
+                SearchQuery(
+                    departmentFilterValue = departmentFilter,
+                    order = "-date/creators_name/title"
+                )
+            ).onSuccess { page ->
+                _homeState.update {
+                    it.copy(isMyProgramLoading = false, myProgramItems = page.items.take(5), myProgramError = false)
+                }
+            }.onFailure {
+                _homeState.update { it.copy(isMyProgramLoading = false, myProgramError = true) }
+            }
+        }
+    }
+
+    fun openGuidePdf(guideNumber: Int) {
+        val doc = if (guideNumber == 1) {
+            EprintDocument(
+                docId = 9001,
+                filename = "01-Panduan-Mendaftar-Akun-di-RAMA-Unimal.pdf",
+                filesizeBytes = 0L,
+                mimeType = "application/pdf",
+                url = "https://rama.unimal.ac.id/id/eprint/1/1/01-Panduan-Mendaftar-Akun-di-RAMA-Unimal.pdf",
+                security = DocSecurity.PUBLIC,
+                pos = 1
+            )
+        } else {
+            EprintDocument(
+                docId = 9002,
+                filename = "02-Panduan-Unggah-Mandiri-di-RAMA.pdf",
+                filesizeBytes = 0L,
+                mimeType = "application/pdf",
+                url = "https://rama.unimal.ac.id/id/eprint/1/2/02-Panduan-Unggah-Mandiri-di-RAMA.pdf",
+                security = DocSecurity.PUBLIC,
+                pos = 2
+            )
+        }
+        openOrDownloadDocument(
+            eprintId = 1,
+            itemTitle = "Panduan Resmi RAMA Unimal",
+            doc = doc,
+            pinOffline = true,
+            isGuide = true
+        )
+    }
+
+    // --- Browse & Search ---
+
+    fun selectBrowsePillar(pillar: BrowsePillar) {
+        _browseState.update {
+            it.copy(
+                activePillar = pillar,
+                isSearchMode = false,
+                drillTitle = null,
+                drillItems = emptyList(),
+                drillPage = null,
+                activeDrillDivision = null,
+                activeDrillDivisionYear = "",
+                activeDrillSubject = null,
+                activeDrillYear = null,
+                activeDrillAuthor = null,
+                browseError = null
+            )
+        }
+        when (pillar) {
+            BrowsePillar.FACULTIES -> loadFacultyCounts()
+            BrowsePillar.YEARS -> if (_browseState.value.years.isEmpty()) loadYears()
+            BrowsePillar.SUBJECTS -> if (_browseState.value.subjects.isEmpty()) loadSubjects()
+            BrowsePillar.AUTHORS -> if (_browseState.value.authors.isEmpty()) loadCreators("")
+        }
+    }
+
+    private fun loadFacultyCounts() {
+        viewModelScope.launch {
+            repository.fetchDivisionLiveCounts().onSuccess { counts ->
+                _browseState.update {
+                    it.copy(facultyGroups = ProgramCatalog.groupedByFaculty(counts))
+                }
+            }
+        }
+    }
+
+    fun loadYears() {
+        viewModelScope.launch {
+            _browseState.update { it.copy(isBrowseLoading = true, browseError = null) }
+            repository.fetchYears()
+                .onSuccess { list -> _browseState.update { it.copy(isBrowseLoading = false, years = list) } }
+                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+        }
+    }
+
+    fun loadSubjects() {
+        viewModelScope.launch {
+            _browseState.update { it.copy(isBrowseLoading = true, browseError = null) }
+            repository.fetchSubjects()
+                .onSuccess { list -> _browseState.update { it.copy(isBrowseLoading = false, subjects = list) } }
+                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+        }
+    }
+
+    fun loadCreators(indexHref: String, label: String = "A") {
+        viewModelScope.launch {
+            _browseState.update { it.copy(isBrowseLoading = true, browseError = null, selectedAuthorLetter = label) }
+            repository.fetchCreators(indexHref)
+                .onSuccess { (letters, list) ->
+                    _browseState.update {
+                        it.copy(
+                            isBrowseLoading = false,
+                            authorLetters = if (letters.isNotEmpty()) letters else it.authorLetters,
+                            authors = list
+                        )
+                    }
+                }
+                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+        }
+    }
+
+    fun openDivision(program: DivisionNode, year: String = "", offset: Int = 0) {
+        viewModelScope.launch {
+            _browseState.update {
+                it.copy(
+                    drillTitle = "${program.code} • ${program.name}",
+                    isBrowseLoading = true,
+                    browseError = null,
+                    drillItems = emptyList(),
+                    drillPage = null,
+                    activeDrillDivision = program,
+                    activeDrillDivisionYear = year,
+                    activeDrillSubject = null,
+                    activeDrillYear = null,
+                    activeDrillAuthor = null
+                )
+            }
+            repository.fetchDivisionPage(program, year, offset)
+                .onSuccess { page ->
+                    _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) }
+                }
+                .onFailure { e ->
+                    _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) }
+                }
+        }
+    }
+
+    fun openYear(year: String, offset: Int = 0) {
+        viewModelScope.launch {
+            _browseState.update {
+                it.copy(
+                    drillTitle = "Koleksi Tahun $year",
+                    isBrowseLoading = true,
+                    browseError = null,
+                    drillItems = emptyList(),
+                    drillPage = null,
+                    activeDrillDivision = null,
+                    activeDrillDivisionYear = "",
+                    activeDrillSubject = null,
+                    activeDrillYear = year,
+                    activeDrillAuthor = null
+                )
+            }
+            repository.fetchItemsByYear(year, offset)
+                .onSuccess { page ->
+                    _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) }
+                }
+                .onFailure { e ->
+                    _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) }
+                }
+        }
+    }
+
+    fun openSubject(node: SubjectNode, offset: Int = 0) {
+        viewModelScope.launch {
+            _browseState.update {
+                it.copy(
+                    drillTitle = node.title,
+                    isBrowseLoading = true,
+                    browseError = null,
+                    drillItems = emptyList(),
+                    drillPage = null,
+                    activeDrillDivision = null,
+                    activeDrillDivisionYear = "",
+                    activeDrillSubject = node,
+                    activeDrillYear = null,
+                    activeDrillAuthor = null
+                )
+            }
+            repository.fetchSubjectPage(node, offset)
+                .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
+                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+        }
+    }
+
+    fun openAuthor(entry: AuthorEntry) {
+        viewModelScope.launch {
+            _browseState.update {
+                it.copy(
+                    drillTitle = "Karya: ${entry.name}",
+                    isBrowseLoading = true,
+                    browseError = null,
+                    drillItems = emptyList(),
+                    drillPage = null,
+                    activeDrillDivision = null,
+                    activeDrillDivisionYear = "",
+                    activeDrillSubject = null,
+                    activeDrillYear = null,
+                    activeDrillAuthor = entry
+                )
+            }
+            repository.fetchCreatorItems(entry.href)
+                .onSuccess { items -> _browseState.update { it.copy(isBrowseLoading = false, drillItems = items) } }
+                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+        }
+    }
+
+    fun paginateActiveDrill(newOffset: Int) {
+        val st = _browseState.value
+        when {
+            st.activeDrillDivision != null -> openDivision(st.activeDrillDivision, st.activeDrillDivisionYear, newOffset)
+            st.activeDrillSubject != null -> openSubject(st.activeDrillSubject, newOffset)
+            st.activeDrillYear != null -> openYear(st.activeDrillYear, newOffset)
+        }
+    }
+
+    fun retryActiveDrill() {
+        val st = _browseState.value
+        when {
+            st.activeDrillDivision != null -> openDivision(st.activeDrillDivision, st.activeDrillDivisionYear, 0)
+            st.activeDrillSubject != null -> openSubject(st.activeDrillSubject, 0)
+            st.activeDrillYear != null -> openYear(st.activeDrillYear, 0)
+            st.activeDrillAuthor != null -> openAuthor(st.activeDrillAuthor)
+        }
+    }
+
+    fun closeDrillDown() {
+        _browseState.update {
+            it.copy(
+                drillTitle = null,
+                drillItems = emptyList(),
+                drillPage = null,
+                activeDrillDivision = null,
+                activeDrillDivisionYear = "",
+                activeDrillSubject = null,
+                activeDrillYear = null,
+                activeDrillAuthor = null,
+                browseError = null
+            )
+        }
+    }
+
+    fun runSearch(query: SearchQuery) {
+        viewModelScope.launch {
+            _browseState.update {
+                it.copy(
+                    isSearchMode = true,
+                    searchQuery = query,
+                    isSearching = true,
+                    searchError = null,
+                    drillTitle = null,
+                    drillItems = emptyList(),
+                    drillPage = null
+                )
+            }
+            val hist = query.keyword.ifBlank { query.title }.ifBlank { query.author }
+            if (hist.isNotBlank() && query.offset == 0) {
+                repository.recordSearchHistory(hist)
+            }
+            repository.search(query)
+                .onSuccess { page ->
+                    _browseState.update { it.copy(isSearching = false, searchResult = page) }
+                }
+                .onFailure { e ->
+                    _browseState.update {
+                        it.copy(
+                            isSearching = false,
+                            searchError = e.message ?: "Pencarian gagal."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun exitSearchMode() {
+        _browseState.update {
+            it.copy(
+                isSearchMode = false,
+                searchError = null,
+                searchQuery = SearchQuery()
+            )
+        }
+    }
+
+    fun deleteSearchHistory(q: String) {
+        viewModelScope.launch { repository.deleteSearchQuery(q) }
+    }
+
+    fun clearSearchHistory() {
+        viewModelScope.launch {
+            repository.clearSearchHistory()
+            _toastEvents.tryEmit("Riwayat pencarian dibersihkan.")
+        }
+    }
+
+    // --- Detail, Bookmarks, & Documents ---
+
+    fun loadItemDetail(eprintId: Int) {
+        viewModelScope.launch {
+            _detailState.update { DetailUiState(isLoading = true) }
+            repository.fetchItemDetail(eprintId)
+                .onSuccess { item ->
+                    _detailState.update { DetailUiState(isLoading = false, item = item) }
+                    repository.recordReadHistory(item)
+                }
+                .onFailure { e ->
+                    _detailState.update {
+                        DetailUiState(
+                            isLoading = false,
+                            errorMessage = e.message ?: "Gagal memuat detail karya ilmiah."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun observeIsBookmarked(eprintId: Int) = repository.observeIsBookmarked(eprintId)
+    fun observeDownloadedForItem(eprintId: Int) = repository.observeDownloadedForItem(eprintId)
+
+    fun toggleBookmark(item: EprintItem) {
+        viewModelScope.launch {
+            val saved = repository.toggleBookmark(item)
+            _toastEvents.tryEmit(
+                if (saved) "Disimpan ke Daftar Bookmark" else "Dihapus dari Bookmark"
+            )
+        }
+    }
+
+    fun removeBookmark(eprintId: Int) {
+        viewModelScope.launch {
+            repository.removeBookmark(eprintId)
+            _toastEvents.tryEmit("Dihapus dari Bookmark")
+        }
+    }
+
+    fun clearReadHistory() {
+        viewModelScope.launch {
+            repository.clearReadHistory()
+            _toastEvents.tryEmit("Riwayat baca dibersihkan.")
+        }
+    }
+
+    fun openOrDownloadDocument(
+        eprintId: Int,
+        itemTitle: String,
+        doc: EprintDocument,
+        pinOffline: Boolean,
+        isGuide: Boolean = false
+    ) {
+        if (doc.isRestricted && authState.value is AuthState.Guest) {
+            pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
+            _showLoginSheet.value = true
+            _toastEvents.tryEmit("Berkas ini khusus anggota RAMA Unimal. Silakan login terlebih dahulu.")
+            return
+        }
+
+        viewModelScope.launch {
+            _detailState.update {
+                it.copy(activeDownloadDocId = doc.docId, downloadProgress = DownloadProgress(0L, doc.filesizeBytes))
+            }
+            val result = repository.preparePdfFile(
+                eprintId = eprintId,
+                itemTitle = itemTitle,
+                doc = doc,
+                pinOffline = pinOffline,
+                isGuide = isGuide,
+                onProgress = { prog ->
+                    _detailState.update { it.copy(downloadProgress = prog) }
+                }
+            )
+            _detailState.update { it.copy(activeDownloadDocId = null, downloadProgress = null) }
+
+            result.onSuccess { file ->
+                refreshStorageMetrics()
+                if (pinOffline) {
+                    _toastEvents.tryEmit("${doc.filename} tersimpan untuk baca offline.")
+                }
+                val savedLast = (repository.getSavedLastPage(eprintId) - 1).coerceAtLeast(0)
+                _openPdfEvents.tryEmit(
+                    OpenPdfRequest(
+                        eprintId = eprintId,
+                        docId = doc.docId,
+                        itemTitle = itemTitle,
+                        filename = doc.filename,
+                        filePath = file.absolutePath,
+                        isRestricted = doc.isRestricted,
+                        initialPage = savedLast
+                    )
+                )
+            }.onFailure { err ->
+                if (err is AuthRequiredException) {
+                    pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
+                    _showLoginSheet.value = true
+                }
+                _toastEvents.tryEmit(err.message ?: "Gagal membuka berkas PDF.")
+            }
+        }
+    }
+
+    fun openOfflineEntity(entity: DownloadedPdfEntity) {
+        val file = File(entity.localPath)
+        if (!file.exists()) {
+            _toastEvents.tryEmit("Berkas offline tidak ditemukan di penyimpanan.")
+            return
+        }
+        viewModelScope.launch {
+            val savedLast = (repository.getSavedLastPage(entity.eprintId) - 1).coerceAtLeast(0)
+            _openPdfEvents.tryEmit(
+                OpenPdfRequest(
+                    eprintId = entity.eprintId,
+                    docId = entity.docId,
+                    itemTitle = entity.itemTitle,
+                    filename = entity.filename,
+                    filePath = entity.localPath,
+                    isRestricted = entity.isRestricted,
+                    initialPage = savedLast
+                )
+            )
+        }
+    }
+
+    fun deleteOfflinePdf(entity: DownloadedPdfEntity) {
+        viewModelScope.launch {
+            repository.deleteOfflinePdf(entity)
+            refreshStorageMetrics()
+            _toastEvents.tryEmit("${entity.filename} dihapus dari brankas offline.")
+        }
+    }
+
+    fun pinPdfFromReader(
+        eprintId: Int,
+        docId: Int,
+        itemTitle: String,
+        filename: String,
+        currentPath: String,
+        isRestricted: Boolean
+    ) {
+        viewModelScope.launch {
+            repository.pinLocalPdfOffline(
+                eprintId = eprintId,
+                docId = docId,
+                itemTitle = itemTitle,
+                filename = filename,
+                currentPath = currentPath,
+                isRestricted = isRestricted
+            )
+                .onSuccess {
+                    refreshStorageMetrics()
+                    _toastEvents.tryEmit("$filename tersimpan di Brankas Offline.")
+                }
+                .onFailure { err ->
+                    _toastEvents.tryEmit(err.message ?: "Gagal menyimpan PDF offline.")
+                }
+        }
+    }
+
+    fun updateReadingPage(eprintId: Int, itemTitle: String, page: Int, totalPages: Int) {
+        viewModelScope.launch {
+            repository.updateReadingProgress(
+                eprintId = eprintId,
+                fallbackTitle = itemTitle,
+                lastPage = page,
+                totalPages = totalPages
+            )
+        }
+    }
+
+    // --- Auth, Dashboard, Settings, Cache ---
+
+    fun openLoginSheet() {
+        _accountState.update { it.copy(loginError = null) }
+        _showLoginSheet.value = true
+    }
+
+    fun dismissLoginSheet() {
+        _showLoginSheet.value = false
+    }
+
+    fun login(username: String, password: String) {
+        viewModelScope.launch {
+            _accountState.update { it.copy(isLoggingIn = true, loginError = null) }
+            repository.login(username, password)
+                .onSuccess { profile ->
+                    _accountState.update { it.copy(isLoggingIn = false, profile = profile, loginError = null) }
+                    _showLoginSheet.value = false
+                    _toastEvents.tryEmit("Selamat datang, ${profile.fullName.ifBlank { profile.username }}")
+                    val pending = pendingRestrictedPdf
+                    if (pending != null) {
+                        pendingRestrictedPdf = null
+                        openOrDownloadDocument(
+                            eprintId = pending.eprintId,
+                            itemTitle = pending.itemTitle,
+                            doc = pending.doc,
+                            pinOffline = pending.pinOffline
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    val msg = if (err is AuthRequiredException) {
+                        "Username atau kata sandi RAMA Unimal salah."
+                    } else {
+                        err.message ?: "Gagal masuk ke RAMA Unimal."
+                    }
+                    _accountState.update { it.copy(isLoggingIn = false, loginError = msg) }
+                }
+        }
+    }
+
+    fun logout() {
+        repository.logout()
+        pendingRestrictedPdf = null
+        _toastEvents.tryEmit("Berhasil keluar. Aplikasi kini berjalan dalam Mode Tamu.")
+    }
+
+    fun loadAccountDashboard() {
+        if (authState.value is AuthState.Guest) return
+        viewModelScope.launch {
+            _accountState.update { it.copy(isLoadingDashboard = true, dashboardError = null) }
+            repository.fetchUserDashboard()
+                .onSuccess { (profile, deposits) ->
+                    _accountState.update {
+                        it.copy(
+                            isLoadingDashboard = false,
+                            profile = profile ?: it.profile,
+                            deposits = deposits
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _accountState.update {
+                        it.copy(
+                            isLoadingDashboard = false,
+                            dashboardError = err.message ?: "Gagal memuat status unggah mandiri."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { settingsStore.setThemeMode(mode) }
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setDynamicColor(enabled) }
+    }
+
+    fun setReduceMotion(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setReduceMotion(enabled) }
+    }
+
+    fun setMyProgram(program: DivisionNode?) {
+        viewModelScope.launch {
+            if (program == null) {
+                settingsStore.setMyDepartment("", "")
+            } else {
+                settingsStore.setMyDepartment(program.departmentFilterValue, program.name)
+            }
+        }
+    }
+
+    fun setMaxPdfCacheMb(limitMb: Int) {
+        viewModelScope.launch {
+            settingsStore.setMaxPdfCacheMb(limitMb)
+            pdfStorage.enforceCacheLimit(limitMb)
+            refreshStorageMetrics()
+        }
+    }
+
+    fun clearTempCache() {
+        viewModelScope.launch {
+            val freed = pdfStorage.clearTempCache()
+            refreshStorageMetrics()
+            _toastEvents.tryEmit("Cache sementara dibersihkan (${com.example.domain.model.formatBytes(freed)}). Bookmark & PDF offline tetap aman.")
+        }
+    }
+
+    fun refreshStorageMetrics() {
+        viewModelScope.launch {
+            val tempBytes = pdfStorage.getTempCacheSizeBytes()
+            val offlineBytes = pdfStorage.getOfflineVaultSizeBytes()
+            _accountState.update {
+                it.copy(tempCacheBytes = tempBytes, offlineVaultBytes = offlineBytes)
+            }
+        }
+    }
+}

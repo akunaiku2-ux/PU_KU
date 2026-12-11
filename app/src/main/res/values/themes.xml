@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RamaUnimal" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <style name="Theme.RamaUnimal.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#0F5048</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_round</item>
+        <item name="postSplashScreenTheme">@style/Theme.RamaUnimal</item>
+    </style>
+</resources>

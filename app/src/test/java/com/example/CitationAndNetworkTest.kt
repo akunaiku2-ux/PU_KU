@@ -1,0 +1,121 @@
+package com.example
+
+import com.example.data.auth.AuthState
+import com.example.data.auth.CredentialStore
+import com.example.data.local.PdfCacheEviction
+import com.example.data.remote.AutoReloginAuthenticator
+import com.example.domain.CitationFormatter
+import com.example.domain.model.CitationFormat
+import com.example.domain.model.EprintItem
+import com.example.domain.model.UserProfile
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class CitationAndNetworkTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val sampleItem = EprintItem(
+        eprintId = 99001,
+        title = "Implementasi Sistem Informasi Akademik Terpadu",
+        authors = listOf("Budi Santoso"),
+        year = "2026",
+        thesisType = "S1",
+        departmentName = "Teknik Informatika",
+        keywords = listOf("Android", "Repositori"),
+        uri = "https://rama.unimal.ac.id/id/eprint/99001/"
+    )
+
+    @Test
+    fun `CitationFormatter produces valid APA, IEEE, BibTeX, and RIS outputs`() {
+        val apa = CitationFormatter.format(sampleItem, CitationFormat.APA)
+        assertTrue(apa.contains("Santoso, B. (2026)."))
+        assertTrue(apa.contains("RAMA Universitas Malikussaleh"))
+
+        val ieee = CitationFormatter.format(sampleItem, CitationFormat.IEEE)
+        assertTrue(ieee.contains("B. Santoso, \"Implementasi Sistem Informasi Akademik Terpadu,\""))
+        assertTrue(ieee.contains("2026."))
+
+        val bib = CitationFormatter.format(sampleItem, CitationFormat.BIBTEX)
+        assertTrue(bib.startsWith("@mastersthesis{rama_unimal_99001,"))
+        assertTrue(bib.contains("author = {Budi Santoso},"))
+
+        val ris = CitationFormatter.format(sampleItem, CitationFormat.RIS)
+        assertTrue(ris.contains("TY  - THES"))
+        assertTrue(ris.contains("AU  - Budi Santoso"))
+        assertTrue(ris.contains("KW  - Android"))
+        assertTrue(ris.trimEnd().endsWith("ER  -"))
+    }
+
+    @Test
+    fun `AutoReloginAuthenticator retries once with fresh Basic auth header and stops loop`() {
+        val fakeStore = object : CredentialStore {
+            override val authState: StateFlow<AuthState> = MutableStateFlow(AuthState.Guest)
+            override fun getBasicAuthHeader(): String = "Basic Y29udG9oOnBhc3M="
+            override fun saveCredentials(username: String, password: String, profile: UserProfile?) {}
+            override fun updateProfile(profile: UserProfile) {}
+            override fun clear() {}
+        }
+        val authenticator = AutoReloginAuthenticator(fakeStore)
+
+        val initialReq = Request.Builder().url("https://rama.unimal.ac.id/id/eprint/1/full.pdf").build()
+        val resp401 = Response.Builder()
+            .request(initialReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(401)
+            .message("Unauthorized")
+            .build()
+
+        val retried = authenticator.authenticate(null, resp401)
+        assertNotNull(retried)
+        assertEquals("Basic Y29udG9oOnBhc3M=", retried!!.header("Authorization"))
+
+        // Second consecutive 401 with same header must stop retrying
+        val second401 = Response.Builder()
+            .request(retried)
+            .protocol(Protocol.HTTP_1_1)
+            .code(401)
+            .message("Unauthorized")
+            .priorResponse(resp401)
+            .build()
+
+        assertNull(authenticator.authenticate(null, second401))
+    }
+
+    @Test
+    fun `PdfCacheEviction evicts oldest temp files while leaving offline vault untouched`() {
+        val tempDir = tempFolder.newFolder("pdf_cache")
+        val offlineDir = tempFolder.newFolder("pdfs")
+
+        val oldFile = File(tempDir, "old.pdf").apply {
+            writeBytes(ByteArray(600))
+            setLastModified(1_000L)
+        }
+        val newerFile = File(tempDir, "newer.pdf").apply {
+            writeBytes(ByteArray(600))
+            setLastModified(2_000L)
+        }
+        val pinnedOffline = File(offlineDir, "pinned.pdf").apply {
+            writeBytes(ByteArray(1024))
+        }
+
+        val removed = PdfCacheEviction.evictToLimit(tempDir, maxBytes = 700L)
+        assertEquals(1, removed)
+        assertFalse(oldFile.exists())
+        assertTrue(newerFile.exists())
+        assertTrue(pinnedOffline.exists())
+    }
+}

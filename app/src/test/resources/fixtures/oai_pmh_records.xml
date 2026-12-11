@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <ListRecords>
+    <record>
+      <header>
+        <identifier>oai::99001</identifier>
+      </header>
+      <metadata>
+        <oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>Implementasi Sistem Informasi Akademik</dc:title>
+          <dc:creator>Santoso, Budi</dc:creator>
+          <dc:date>2026-06-15</dc:date>
+          <dc:type>Thesis</dc:type>
+          <dc:relation>https://rama.unimal.ac.id/id/eprint/99001/</dc:relation>
+        </oai_dc:dc>
+      </metadata>
+    </record>
+    <resumptionToken>token_page_2</resumptionToken>
+  </ListRecords>
+</OAI-PMH>

@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">RAMA Unimal</string>
+    <string name="nav_home">Beranda</string>
+    <string name="nav_browse">Jelajah</string>
+    <string name="nav_saved">Tersimpan</string>
+    <string name="nav_account">Akun</string>
+    <string name="search_hint">Cari judul, penulis, NIM, atau abstrak…</string>
+    <string name="error_network_generic">Gagal terhubung ke server RAMA Unimal. Periksa koneksi internet Anda.</string>
+    <string name="retry_action">Coba Lagi</string>
+    <string name="guest_mode_label">Mode Tamu</string>
+</resources>

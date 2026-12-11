@@ -1,0 +1,215 @@
+package com.example.data.remote
+
+import android.util.Base64
+import com.example.data.auth.CredentialStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Authenticator
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.Route
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+
+class AuthRequiredException(message: String = "Silakan login akun RAMA Unimal untuk mengakses berkas ini.") :
+    IOException(message)
+
+class AuthHeaderInterceptor(
+    private val credentialStore: CredentialStore
+) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val original = chain.request()
+        val header = credentialStore.getBasicAuthHeader()
+        val req = if (!header.isNullOrBlank() &&
+            original.url.host.equals("rama.unimal.ac.id", ignoreCase = true) &&
+            original.header("Authorization") == null
+        ) {
+            original.newBuilder()
+                .header("Authorization", header)
+                .build()
+        } else {
+            original
+        }
+        return chain.proceed(req)
+    }
+}
+
+/**
+ * Transparently handles HTTP 401 Basic Auth challenges by re-supplying encrypted credentials
+ * from Android Keystore (max 1 retry per request to prevent loops).
+ */
+class AutoReloginAuthenticator(
+    private val credentialStore: CredentialStore
+) : Authenticator {
+    override fun authenticate(route: Route?, response: Response): Request? {
+        if (responseCount(response) >= 2) return null
+        val freshHeader = credentialStore.getBasicAuthHeader() ?: return null
+        if (response.request.header("Authorization") == freshHeader) return null
+        return response.request.newBuilder()
+            .header("Authorization", freshHeader)
+            .build()
+    }
+
+    private fun responseCount(response: Response): Int {
+        var result = 1
+        var prior = response.priorResponse
+        while (prior != null) {
+            result++
+            prior = prior.priorResponse
+        }
+        return result
+    }
+}
+
+class PersistentMemoryCookieJar : CookieJar {
+    private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (cookies.isEmpty()) return
+        val existing = store.getOrPut(url.host) { mutableListOf() }
+        synchronized(existing) {
+            val names = cookies.map { it.name }.toSet()
+            existing.removeAll { it.name in names }
+            existing.addAll(cookies.filter { it.expiresAt > System.currentTimeMillis() })
+        }
+    }
+
+    override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val list = store[url.host] ?: return emptyList()
+        val now = System.currentTimeMillis()
+        synchronized(list) {
+            list.removeAll { it.expiresAt <= now }
+            return list.filter { it.matches(url) }
+        }
+    }
+
+    fun clear() = store.clear()
+}
+
+data class DownloadProgress(
+    val bytesRead: Long,
+    val totalBytes: Long
+) {
+    val fraction: Float
+        get() = if (totalBytes > 0L) (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else -1f
+}
+
+@Singleton
+class RamaApiClient @Inject constructor(
+    private val credentialStore: CredentialStore
+) {
+    val cookieJar = PersistentMemoryCookieJar()
+
+    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
+        .addInterceptor(AuthHeaderInterceptor(credentialStore))
+        .authenticator(AutoReloginAuthenticator(credentialStore))
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    suspend fun getText(url: String, customBasicAuth: String? = null): String = withContext(Dispatchers.IO) {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .get()
+        if (!customBasicAuth.isNullOrBlank()) {
+            builder.header("Authorization", customBasicAuth)
+        }
+        okHttpClient.newCall(builder.build()).execute().use { resp ->
+            if (resp.code == 401) throw AuthRequiredException()
+            if (!resp.isSuccessful) throw IOException("Server RAMA merespons HTTP ${resp.code}")
+            resp.body?.string() ?: throw IOException("Respons kosong dari server")
+        }
+    }
+
+    suspend fun verifyCredentialsAndFetchProfileHtml(username: String, password: String): String =
+        withContext(Dispatchers.IO) {
+            val header = "Basic " + Base64.encodeToString(
+                "${username.trim()}:$password".toByteArray(Charsets.UTF_8),
+                Base64.NO_WRAP
+            )
+            // Read-Only GET verification against User::View
+            getText("$BASE_URL/cgi/users/home?screen=User::View", customBasicAuth = header)
+        }
+
+    /**
+     * Streams PDF directly into FileOutputStream (8KB buffer) to avoid holding multi-MB ByteArrays in RAM.
+     */
+    suspend fun downloadPdfToFile(
+        url: String,
+        targetFile: File,
+        onProgress: (DownloadProgress) -> Unit = {}
+    ): File = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+
+        val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        targetFile.parentFile?.mkdirs()
+
+        okHttpClient.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw AuthRequiredException()
+            if (!resp.isSuccessful) throw IOException("Gagal mengunduh PDF (HTTP ${resp.code})")
+
+            val body = resp.body ?: throw IOException("Berkas PDF kosong")
+            val contentType = resp.header("Content-Type").orEmpty()
+            val total = body.contentLength()
+
+            body.byteStream().use { input ->
+                val headerBuf = ByteArray(8)
+                val firstRead = input.read(headerBuf)
+                if (firstRead <= 0) throw IOException("Berkas PDF tidak memiliki data")
+                val headerStr = String(headerBuf, 0, firstRead, Charsets.US_ASCII)
+                if (!headerStr.startsWith("%PDF") && contentType.contains("text/html", ignoreCase = true)) {
+                    throw AuthRequiredException("Akses berkas memerlukan login akun RAMA Unimal.")
+                }
+
+                FileOutputStream(tempFile).use { output ->
+                    output.write(headerBuf, 0, firstRead)
+                    var readSoFar = firstRead.toLong()
+                    onProgress(DownloadProgress(readSoFar, total))
+
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n == -1) break
+                        output.write(buffer, 0, n)
+                        readSoFar += n
+                        onProgress(DownloadProgress(readSoFar, total))
+                    }
+                    output.flush()
+                }
+            }
+        }
+
+        if (targetFile.exists()) targetFile.delete()
+        if (!tempFile.renameTo(targetFile)) {
+            tempFile.copyTo(targetFile, overwrite = true)
+            tempFile.delete()
+        }
+        targetFile
+    }
+
+    companion object {
+        const val BASE_URL = "https://rama.unimal.ac.id"
+        private const val USER_AGENT = "RAMA-Unimal-Android/1.0"
+
+        fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8")
+    }
+}
