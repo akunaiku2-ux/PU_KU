@@ -194,6 +194,7 @@ class RamaViewModel @Inject constructor(
     private var loginJob: Job? = null
     private val authMutationMutex = kotlinx.coroutines.sync.Mutex()
     private var documentDownloadJob: Job? = null
+    private var pinPdfJob: Job? = null
 
     private val _showLoginSheet = MutableStateFlow(false)
     val showLoginSheet: StateFlow<Boolean> = _showLoginSheet.asStateFlow()
@@ -815,22 +816,31 @@ class RamaViewModel @Inject constructor(
         currentPath: String,
         isRestricted: Boolean
     ) {
-        viewModelScope.launch {
-            repository.pinLocalPdfOffline(
-                eprintId = eprintId,
-                docId = docId,
-                itemTitle = itemTitle,
-                filename = filename,
-                currentPath = currentPath,
-                isRestricted = isRestricted
-            )
-                .onSuccess {
-                    refreshStorageMetrics()
-                    _toastEvents.tryEmit("$filename tersimpan di Brankas Offline.")
-                }
-                .onFailure { err ->
-                    _toastEvents.tryEmit(err.message ?: "Gagal menyimpan PDF offline.")
-                }
+        if (pinPdfJob?.isActive == true) {
+            _toastEvents.tryEmit("Penyimpanan PDF sedang berlangsung.")
+            return
+        }
+
+        pinPdfJob = viewModelScope.launch {
+            try {
+                repository.pinLocalPdfOffline(
+                    eprintId = eprintId,
+                    docId = docId,
+                    itemTitle = itemTitle,
+                    filename = filename,
+                    currentPath = currentPath,
+                    isRestricted = isRestricted
+                )
+                    .onSuccess {
+                        refreshStorageMetrics()
+                        _toastEvents.tryEmit("$filename tersimpan di Brankas Offline.")
+                    }
+                    .onFailure { err ->
+                        _toastEvents.tryEmit(err.message ?: "Gagal menyimpan PDF offline.")
+                    }
+            } finally {
+                pinPdfJob = null
+            }
         }
     }
 

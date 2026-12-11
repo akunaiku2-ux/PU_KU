@@ -185,11 +185,13 @@ fun PdfReaderScreen(
         }
 
         onPageChanged(safePage + 1, pageCount)
+        loadError = null
         val cached = bitmapCache.get(safePage)
         if (cached != null && !cached.isRecycled) {
             currentBitmap = cached
             isRendering = false
         } else {
+            currentBitmap = null
             isRendering = true
             val rendered = withContext(Dispatchers.IO) {
                 renderPageSafe(activeRenderer, renderMutex, safePage)

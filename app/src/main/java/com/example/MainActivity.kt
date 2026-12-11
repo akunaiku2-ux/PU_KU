@@ -179,7 +179,9 @@ private fun RamaAppRoot(
                     isRestricted = req.isRestricted,
                     initialPage = req.initialPage
                 )
-            )
+            ) {
+                launchSingleTop = true
+            }
         }
     }
 
