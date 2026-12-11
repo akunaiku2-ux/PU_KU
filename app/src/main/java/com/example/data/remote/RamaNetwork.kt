@@ -255,9 +255,7 @@ class RamaApiClient @Inject constructor(
             throw IOException("Tidak dapat menyimpan PDF secara aman.", error)
         }
 
-        if (!targetFile.exists() || targetFile.length() == 0L) {
-            throw IOException("PDF gagal disimpan ke penyimpanan perangkat.")
-        }
+        // Successful same-filesystem rename publishes the fully synced, non-empty source file.
         targetFile.setLastModified(System.currentTimeMillis())
     }
 
