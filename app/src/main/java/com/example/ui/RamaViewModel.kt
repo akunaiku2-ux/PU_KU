@@ -797,9 +797,13 @@ class RamaViewModel @Inject constructor(
 
     fun deleteOfflinePdf(entity: DownloadedPdfEntity) {
         viewModelScope.launch {
-            repository.deleteOfflinePdf(entity)
+            val result = repository.deleteOfflinePdf(entity)
             refreshStorageMetrics()
-            _toastEvents.tryEmit("${entity.filename} dihapus dari brankas offline.")
+            result.onSuccess {
+                _toastEvents.tryEmit("${entity.filename} dihapus dari brankas offline.")
+            }.onFailure { error ->
+                _toastEvents.tryEmit(error.message ?: "Gagal menghapus PDF offline.")
+            }
         }
     }
 

@@ -551,9 +551,14 @@ class RamaRepository @Inject constructor(
         }
     }
 
-    suspend fun deleteOfflinePdf(entity: DownloadedPdfEntity) {
-        runCatchingCancellable { File(entity.localPath).delete() }
-        downloadedPdfDao.deleteByKey(entity.docKey)
+    suspend fun deleteOfflinePdf(entity: DownloadedPdfEntity): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val file = File(entity.localPath)
+            if (file.exists() && !file.delete()) {
+                throw IOException("Tidak dapat menghapus berkas ${entity.filename} dari penyimpanan.")
+            }
+            downloadedPdfDao.deleteByKey(entity.docKey)
+        }
     }
 
     suspend fun pinLocalPdfOffline(
