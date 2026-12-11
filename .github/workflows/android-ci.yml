@@ -52,7 +52,29 @@ jobs:
         run: |
           echo "### Gradle failure details" >> "$GITHUB_STEP_SUMMARY"
           tail -n 100 gradle-ci.log >> "$GITHUB_STEP_SUMMARY"
-          detail="$(tail -n 30 gradle-ci.log | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')"
+          {
+            awk 'index($0, "* What went wrong:") == 1 { capture = 1 } capture { print } capture && index($0, "* Try:") == 1 { exit }' gradle-ci.log
+            python3 - <<'PY'
+          import glob
+          import xml.etree.ElementTree as ET
+
+          for path in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+              root = ET.parse(path).getroot()
+              for case in root.iter("testcase"):
+                  failure = case.find("failure")
+                  if failure is None:
+                      failure = case.find("error")
+                  if failure is not None:
+                      print(f"FAILED {case.get('classname')}.{case.get('name')}: {failure.get('message', '')}")
+                      if failure.text:
+                          print(failure.text)
+          PY
+          } > gradle-failure-summary.txt
+          cat gradle-failure-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          detail="$(head -c 5000 gradle-failure-summary.txt | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')"
+          if [ -z "$detail" ]; then
+            detail="Gradle failed; inspect the workflow job summary for the captured log tail."
+          fi
           echo "::error title=Gradle failure::$detail"
 
       - name: Fail job when build or tests fail
