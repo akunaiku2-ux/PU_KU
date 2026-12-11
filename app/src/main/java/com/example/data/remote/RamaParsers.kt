@@ -306,6 +306,7 @@ object RamaParsers {
             val link = tr.selectFirst("a[href*=/id/eprint/]") ?: return@mapNotNull null
             val url = normalizeUrl(link.attr("href"))
             val id = Regex("/id/eprint/(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it > 0 }
                 ?: return@mapNotNull null
             val title = unescapeClean(link.text())
             val authors = tr.select("span.person_name").map { unescapeClean(it.text()) }.filter { it.isNotBlank() }
@@ -439,6 +440,7 @@ object RamaParsers {
             val link = p.selectFirst("a[href*=/id/eprint/]") ?: return@mapNotNull null
             val url = normalizeUrl(link.attr("href"))
             val id = Regex("/id/eprint/(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it > 0 }
                 ?: return@mapNotNull null
             val authors = p.select("span.person_name").map { unescapeClean(it.text()) }.filter { it.isNotBlank() }
             val year = Regex("\\((\\d{4})\\)").find(p.text())?.groupValues?.getOrNull(1).orEmpty()
@@ -459,6 +461,7 @@ object RamaParsers {
                 ?.replace(".", "")?.trim()?.toIntOrNull() ?: return@mapNotNull null
             val link = tr.selectFirst("td.irstats2_table_cell_object a[href*=/id/eprint/]") ?: return@mapNotNull null
             val id = Regex("/id/eprint/(\\d+)").find(link.attr("href"))?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?.takeIf { it > 0 }
                 ?: return@mapNotNull null
             val count = tr.selectFirst("td.irstats2_table_cell_count span")?.text()?.trim()?.toIntOrNull() ?: 0
             StatEprintEntry(
