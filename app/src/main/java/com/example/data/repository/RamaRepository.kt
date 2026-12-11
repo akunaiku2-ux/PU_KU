@@ -481,10 +481,14 @@ class RamaRepository @Inject constructor(
         val savedEntity = downloadedPdfDao.getByKey(docKey)
         if (savedEntity != null) {
             val savedFile = File(savedEntity.localPath)
-            if (savedFile.exists() && savedFile.length() > 0L) {
+            if (api.hasPdfHeader(savedFile)) {
                 downloadedPdfDao.touchOpened(docKey)
                 return@runCatching savedFile
             }
+            // Remove stale library records so a deleted/missing local file cannot keep appearing
+            // as an offline document after a fresh temporary download.
+            downloadedPdfDao.deleteByKey(docKey)
+            if (savedFile.exists()) savedFile.delete()
         }
 
         val targetFile = if (pinOffline) {
@@ -493,7 +497,7 @@ class RamaRepository @Inject constructor(
             pdfStorage.tempCacheFileFor(eprintId, doc.docId, doc.filename)
         }
 
-        if (targetFile.exists() && targetFile.length() > 0L && !pinOffline) {
+        if (!pinOffline && api.hasPdfHeader(targetFile)) {
             targetFile.setLastModified(System.currentTimeMillis())
             return@runCatching targetFile
         }
@@ -516,7 +520,7 @@ class RamaRepository @Inject constructor(
             )
         } else {
             val maxMb = settingsStore.settingsFlow.first().maxPdfCacheMb
-            pdfStorage.enforceCacheLimit(maxMb)
+            pdfStorage.enforceCacheLimit(maxMb, preserve = targetFile)
         }
 
         targetFile
@@ -569,11 +573,13 @@ class RamaRepository @Inject constructor(
         val profile = RamaParsers.parseUserProfileHtml(profileHtml).let {
             if (it.username.isBlank()) it.copy(username = cleanUser, fullName = it.fullName.ifBlank { cleanUser }) else it
         }
-        credentialStore.saveCredentials(cleanUser, password, profile)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            credentialStore.saveCredentials(cleanUser, password, profile)
+        }
         profile
     }
 
-    fun logout() {
+    suspend fun logout() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         api.cookieJar.clear()
         credentialStore.clear()
     }

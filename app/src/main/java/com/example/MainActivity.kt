@@ -242,7 +242,6 @@ private fun RamaAppRoot(
     }
 
     fun openDetail(eprintId: Int) {
-        viewModel.loadItemDetail(eprintId)
         navController.navigate(DetailRoute(eprintId))
     }
 
@@ -407,6 +406,9 @@ private fun RamaAppRoot(
 
                                     composable<DetailRoute> { entry ->
                                         val route = entry.toRoute<DetailRoute>()
+                                        LaunchedEffect(route.eprintId) {
+                                            viewModel.loadItemDetail(route.eprintId)
+                                        }
                                         val isBookmarked by viewModel.observeIsBookmarked(route.eprintId)
                                             .collectAsStateWithLifecycle(initialValue = false)
                                         val downloadedDocs by viewModel.observeDownloadedForItem(route.eprintId)

@@ -118,4 +118,41 @@ class CitationAndNetworkTest {
         assertTrue(newerFile.exists())
         assertTrue(pinnedOffline.exists())
     }
+
+    @Test
+    fun `PdfCacheEviction does not remove an active download temp file`() {
+        val tempDir = tempFolder.newFolder("pdf_cache_active_download")
+        val cachedPdf = File(tempDir, "cached.pdf").apply {
+            writeBytes(ByteArray(400))
+            setLastModified(1_000L)
+        }
+        val activePart = File(tempDir, "incoming.pdf.123.part").apply {
+            writeBytes(ByteArray(900))
+        }
+
+        val removed = PdfCacheEviction.evictToLimit(tempDir, maxBytes = 200L)
+
+        assertEquals(1, removed)
+        assertFalse(cachedPdf.exists())
+        assertTrue(activePart.exists())
+    }
+
+    @Test
+    fun `PdfCacheEviction preserves the PDF currently being opened even when it exceeds the cap`() {
+        val tempDir = tempFolder.newFolder("pdf_cache_preserve")
+        val oldFile = File(tempDir, "old.pdf").apply {
+            writeBytes(ByteArray(400))
+            setLastModified(1_000L)
+        }
+        val currentPdf = File(tempDir, "current.pdf").apply {
+            writeBytes(ByteArray(900))
+            setLastModified(2_000L)
+        }
+
+        val removed = PdfCacheEviction.evictToLimit(tempDir, maxBytes = 700L, preserve = currentPdf)
+
+        assertEquals(1, removed)
+        assertFalse(oldFile.exists())
+        assertTrue(currentPdf.exists())
+    }
 }

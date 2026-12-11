@@ -2,8 +2,10 @@ package com.example.di
 
 import android.content.Context
 import androidx.room.Room
+import com.example.data.auth.AndroidSecurePreferencesFactory
 import com.example.data.auth.CredentialStore
 import com.example.data.auth.CredentialVault
+import com.example.data.auth.SecurePreferencesFactory
 import com.example.data.local.BookmarkDao
 import com.example.data.local.CachedPayloadDao
 import com.example.data.local.DownloadedPdfDao
@@ -24,6 +26,10 @@ abstract class AuthModule {
     @Binds
     @Singleton
     abstract fun bindCredentialStore(impl: CredentialVault): CredentialStore
+
+    @Binds
+    @Singleton
+    abstract fun bindSecurePreferencesFactory(impl: AndroidSecurePreferencesFactory): SecurePreferencesFactory
 }
 
 @Module

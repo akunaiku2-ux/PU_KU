@@ -123,9 +123,16 @@ fun PdfReaderScreen(
 
     val renderMutex = remember { Mutex() }
     val bitmapCache = remember(filePath) {
-        object : LruCache<Int, Bitmap>(5) {
+        // PdfRenderer pages are full-size ARGB bitmaps. Budget by bytes (not page count) to avoid
+        // keeping several 15–20 MB pages alive on lower-memory phones.
+        val maxCacheBytes = (Runtime.getRuntime().maxMemory() / 12L)
+            .coerceIn(4L * 1024L * 1024L, 24L * 1024L * 1024L)
+            .toInt()
+        object : LruCache<Int, Bitmap>(maxCacheBytes) {
+            override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+
             override fun entryRemoved(evicted: Boolean, key: Int?, oldValue: Bitmap?, newValue: Bitmap?) {
-                // Avoid recycling while Jetpack Compose may hold a reference during the current frame
+                // Avoid recycling while Jetpack Compose may hold a reference during the current frame.
             }
         }
     }

@@ -32,6 +32,7 @@ import com.example.domain.model.SubjectNode
 import com.example.domain.model.UserProfile
 import com.example.domain.model.YearBucket
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -97,7 +98,8 @@ data class DetailUiState(
     val item: EprintItem? = null,
     val errorMessage: String? = null,
     val activeDownloadDocId: Int? = null,
-    val downloadProgress: DownloadProgress? = null
+    val downloadProgress: DownloadProgress? = null,
+    val eprintId: Int? = null
 )
 
 @Immutable
@@ -154,9 +156,27 @@ class RamaViewModel @Inject constructor(
 
     private val _browseState = MutableStateFlow(BrowseUiState())
     val browseState: StateFlow<BrowseUiState> = _browseState.asStateFlow()
+    private var searchJob: Job? = null
+    private var searchRequestGeneration = 0L
+    private var browseJob: Job? = null
+    private var browseRequestGeneration = 0L
+
+    private fun startBrowseRequest(): Long {
+        browseJob?.cancel()
+        browseRequestGeneration += 1
+        return browseRequestGeneration
+    }
+
+    private fun cancelBrowseRequest() {
+        browseRequestGeneration += 1
+        browseJob?.cancel()
+        browseJob = null
+    }
 
     private val _detailState = MutableStateFlow(DetailUiState())
     val detailState: StateFlow<DetailUiState> = _detailState.asStateFlow()
+    private var detailLoadJob: Job? = null
+    private var detailRequestGeneration = 0L
 
     private val _accountState = MutableStateFlow(AccountUiState())
     val accountState: StateFlow<AccountUiState> = _accountState.asStateFlow()
@@ -293,10 +313,19 @@ class RamaViewModel @Inject constructor(
     // --- Browse & Search ---
 
     fun selectBrowsePillar(pillar: BrowsePillar) {
+        cancelBrowseRequest()
+        searchRequestGeneration++
+        searchJob?.cancel()
+        searchJob = null
         _browseState.update {
             it.copy(
                 activePillar = pillar,
                 isSearchMode = false,
+                searchQuery = SearchQuery(),
+                searchResult = null,
+                isSearching = false,
+                searchError = null,
+                isBrowseLoading = false,
                 drillTitle = null,
                 drillItems = emptyList(),
                 drillPage = null,
@@ -317,37 +346,47 @@ class RamaViewModel @Inject constructor(
     }
 
     private fun loadFacultyCounts() {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             repository.fetchDivisionLiveCounts().onSuccess { counts ->
-                _browseState.update {
-                    it.copy(facultyGroups = ProgramCatalog.groupedByFaculty(counts))
+                if (request == browseRequestGeneration) {
+                    _browseState.update { it.copy(facultyGroups = ProgramCatalog.groupedByFaculty(counts)) }
                 }
             }
         }
     }
 
     fun loadYears() {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update { it.copy(isBrowseLoading = true, browseError = null) }
-            repository.fetchYears()
+            val result = repository.fetchYears()
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { list -> _browseState.update { it.copy(isBrowseLoading = false, years = list) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun loadSubjects() {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update { it.copy(isBrowseLoading = true, browseError = null) }
-            repository.fetchSubjects()
+            val result = repository.fetchSubjects()
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { list -> _browseState.update { it.copy(isBrowseLoading = false, subjects = list) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun loadCreators(indexHref: String, label: String = "A") {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update { it.copy(isBrowseLoading = true, browseError = null, selectedAuthorLetter = label) }
-            repository.fetchCreators(indexHref)
+            val result = repository.fetchCreators(indexHref)
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { (letters, list) ->
                     _browseState.update {
                         it.copy(
@@ -357,12 +396,13 @@ class RamaViewModel @Inject constructor(
                         )
                     }
                 }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openDivision(program: DivisionNode, year: String = "", offset: Int = 0) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = "${program.code} • ${program.name}",
@@ -377,18 +417,17 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = null
                 )
             }
-            repository.fetchDivisionPage(program, year, offset)
-                .onSuccess { page ->
-                    _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) }
-                }
-                .onFailure { e ->
-                    _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) }
-                }
+            val result = repository.fetchDivisionPage(program, year, offset)
+            if (request != browseRequestGeneration) return@launch
+            result
+                .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openYear(year: String, offset: Int = 0) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = "Koleksi Tahun $year",
@@ -403,18 +442,17 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = null
                 )
             }
-            repository.fetchItemsByYear(year, offset)
-                .onSuccess { page ->
-                    _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) }
-                }
-                .onFailure { e ->
-                    _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) }
-                }
+            val result = repository.fetchItemsByYear(year, offset)
+            if (request != browseRequestGeneration) return@launch
+            result
+                .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openSubject(node: SubjectNode, offset: Int = 0) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = node.title,
@@ -429,14 +467,17 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = null
                 )
             }
-            repository.fetchSubjectPage(node, offset)
+            val result = repository.fetchSubjectPage(node, offset)
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openAuthor(entry: AuthorEntry) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = "Karya: ${entry.name}",
@@ -451,9 +492,11 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = entry
                 )
             }
-            repository.fetchCreatorItems(entry.href)
+            val result = repository.fetchCreatorItems(entry.href)
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { items -> _browseState.update { it.copy(isBrowseLoading = false, drillItems = items) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
@@ -477,8 +520,10 @@ class RamaViewModel @Inject constructor(
     }
 
     fun closeDrillDown() {
+        cancelBrowseRequest()
         _browseState.update {
             it.copy(
+                isBrowseLoading = false,
                 drillTitle = null,
                 drillItems = emptyList(),
                 drillPage = null,
@@ -493,31 +538,37 @@ class RamaViewModel @Inject constructor(
     }
 
     fun runSearch(query: SearchQuery) {
-        viewModelScope.launch {
-            _browseState.update {
-                it.copy(
-                    isSearchMode = true,
-                    searchQuery = query,
-                    isSearching = true,
-                    searchError = null,
-                    drillTitle = null,
-                    drillItems = emptyList(),
-                    drillPage = null
-                )
-            }
+        cancelBrowseRequest()
+        val request = ++searchRequestGeneration
+        searchJob?.cancel()
+        _browseState.update {
+            it.copy(
+                isSearchMode = true,
+                searchQuery = query,
+                isSearching = true,
+                isBrowseLoading = false,
+                searchError = null,
+                drillTitle = null,
+                drillItems = emptyList(),
+                drillPage = null
+            )
+        }
+        searchJob = viewModelScope.launch {
             val hist = query.keyword.ifBlank { query.title }.ifBlank { query.author }
             if (hist.isNotBlank() && query.offset == 0) {
                 repository.recordSearchHistory(hist)
             }
-            repository.search(query)
+            val result = repository.search(query)
+            if (request != searchRequestGeneration) return@launch
+            result
                 .onSuccess { page ->
                     _browseState.update { it.copy(isSearching = false, searchResult = page) }
                 }
-                .onFailure { e ->
+                .onFailure { error ->
                     _browseState.update {
                         it.copy(
                             isSearching = false,
-                            searchError = e.message ?: "Pencarian gagal."
+                            searchError = error.message ?: "Pencarian gagal."
                         )
                     }
                 }
@@ -525,10 +576,16 @@ class RamaViewModel @Inject constructor(
     }
 
     fun exitSearchMode() {
+        searchRequestGeneration++
+        searchJob?.cancel()
+        searchJob = null
         _browseState.update {
             it.copy(
                 isSearchMode = false,
+                isSearching = false,
+                isBrowseLoading = false,
                 searchError = null,
+                searchResult = null,
                 searchQuery = SearchQuery()
             )
         }
@@ -548,20 +605,23 @@ class RamaViewModel @Inject constructor(
     // --- Detail, Bookmarks, & Documents ---
 
     fun loadItemDetail(eprintId: Int) {
-        viewModelScope.launch {
-            _detailState.update { DetailUiState(isLoading = true) }
+        val request = ++detailRequestGeneration
+        detailLoadJob?.cancel()
+        _detailState.value = DetailUiState(isLoading = true, eprintId = eprintId)
+        detailLoadJob = viewModelScope.launch {
             repository.fetchItemDetail(eprintId)
                 .onSuccess { item ->
-                    _detailState.update { DetailUiState(isLoading = false, item = item) }
+                    if (request != detailRequestGeneration) return@onSuccess
+                    _detailState.value = DetailUiState(isLoading = false, item = item, eprintId = eprintId)
                     repository.recordReadHistory(item)
                 }
-                .onFailure { e ->
-                    _detailState.update {
-                        DetailUiState(
-                            isLoading = false,
-                            errorMessage = e.message ?: "Gagal memuat detail karya ilmiah."
-                        )
-                    }
+                .onFailure { error ->
+                    if (request != detailRequestGeneration) return@onFailure
+                    _detailState.value = DetailUiState(
+                        isLoading = false,
+                        errorMessage = error.message ?: "Gagal memuat detail karya ilmiah.",
+                        eprintId = eprintId
+                    )
                 }
         }
     }
@@ -759,9 +819,11 @@ class RamaViewModel @Inject constructor(
     }
 
     fun logout() {
-        repository.logout()
-        pendingRestrictedPdf = null
-        _toastEvents.tryEmit("Berhasil keluar. Aplikasi kini berjalan dalam Mode Tamu.")
+        viewModelScope.launch {
+            repository.logout()
+            pendingRestrictedPdf = null
+            _toastEvents.tryEmit("Berhasil keluar. Aplikasi kini berjalan dalam Mode Tamu.")
+        }
     }
 
     fun loadAccountDashboard() {

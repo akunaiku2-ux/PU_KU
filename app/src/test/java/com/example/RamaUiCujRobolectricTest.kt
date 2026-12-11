@@ -441,6 +441,29 @@ class RamaUiCujRobolectricTest {
     }
 
     @Test
+    fun itemDetailScreen_doesNotShowMetadataFromAnotherRoute() {
+        composeRule.setContent {
+            RamaTheme(reduceMotion = true) {
+                ItemDetailScreen(
+                    eprintId = 99002,
+                    state = DetailUiState(item = sampleItem, eprintId = sampleItem.eprintId),
+                    isBookmarked = false,
+                    downloadedDocs = emptyList(),
+                    onBack = {},
+                    onRetry = {},
+                    onToggleBookmark = {},
+                    onOpenDocument = { _, _, _ -> },
+                    onAuthorClick = {},
+                    onKeywordClick = {},
+                    onCitationCopied = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Memuat metadata & daftar dokumen…").assertIsDisplayed()
+    }
+
+    @Test
     fun savedLibraryScreen_tabsUnbookmarkDeleteOfflineAndClearHistoryWork() {
         var removedBookmark = 0
         var deletedPdfKey = ""
