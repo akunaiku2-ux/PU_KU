@@ -30,7 +30,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1"
           accept-android-sdk-licenses: true
 
       - name: Create local debug signing key
@@ -80,6 +80,26 @@ jobs:
       - name: Fail job when build or tests fail
         if: steps.gradle.outcome == 'failure'
         run: exit 1
+
+      - name: Verify debug APK is arm64-v8a only
+        if: steps.gradle.outcome == 'success'
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | grep -F "native-code: 'arm64-v8a'"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          python3 - "$apk" <<'PY'
+          import sys
+          import zipfile
+
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk) as archive:
+              members = archive.namelist()
+          native = {name.split('/')[1] for name in members if name.startswith('lib/') and name.endswith('.so')}
+          assert native == {'arm64-v8a'}, f'Unexpected APK native ABIs: {native}'
+          assert 'lib/arm64-v8a/librama_abi_guard.so' in members, 'arm64-v8a ABI marker is missing'
+          print(f'Validated arm64-v8a-only APK: {apk}')
+          PY
 
       - name: Upload installable debug APK
         uses: actions/upload-artifact@v4

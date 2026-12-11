@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.channels.OverlappingFileLockException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -21,8 +23,30 @@ private val Context.dataStore by preferencesDataStore(name = "rama_settings")
 
 private const val ACTIVE_DOWNLOAD_PART_WINDOW_MS = 5 * 60 * 1000L
 
-private fun File.isActiveDownloadPart(now: Long = System.currentTimeMillis()): Boolean =
-    name.endsWith(".part", ignoreCase = true) && now - lastModified() < ACTIVE_DOWNLOAD_PART_WINDOW_MS
+private fun File.isActiveDownloadPart(now: Long = System.currentTimeMillis()): Boolean {
+    if (!name.endsWith(".part", ignoreCase = true)) return false
+    if (now - lastModified() < ACTIVE_DOWNLOAD_PART_WINDOW_MS) return true
+
+    // Long downloads can outlive the freshness window. The downloader holds an exclusive file lock;
+    // check it before treating an older .part as stale so cache maintenance cannot unlink live data.
+    return try {
+        RandomAccessFile(this, "rw").use { file ->
+            val lock = try {
+                file.channel.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            }
+            if (lock == null) {
+                true
+            } else {
+                lock.release()
+                false
+            }
+        }
+    } catch (_: Exception) {
+        true
+    }
+}
 
 @Immutable
 data class UserSettings(

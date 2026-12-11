@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import javax.inject.Inject
 
@@ -153,6 +154,14 @@ class RamaViewModel @Inject constructor(
 
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+    private var homeJob: Job? = null
+    private var homeRequestGeneration = 0L
+    private var myProgramJob: Job? = null
+    private var myProgramRequestGeneration = 0L
+    private var topDownloadedJob: Job? = null
+    private var topDownloadedGeneration = 0L
+    private var topAuthorsJob: Job? = null
+    private var topAuthorsGeneration = 0L
 
     private val _browseState = MutableStateFlow(BrowseUiState())
     val browseState: StateFlow<BrowseUiState> = _browseState.asStateFlow()
@@ -180,6 +189,11 @@ class RamaViewModel @Inject constructor(
 
     private val _accountState = MutableStateFlow(AccountUiState())
     val accountState: StateFlow<AccountUiState> = _accountState.asStateFlow()
+    private var dashboardJob: Job? = null
+    private var dashboardRequestGeneration = 0L
+    private var loginJob: Job? = null
+    private val authMutationMutex = kotlinx.coroutines.sync.Mutex()
+    private var documentDownloadJob: Job? = null
 
     private val _showLoginSheet = MutableStateFlow(false)
     val showLoginSheet: StateFlow<Boolean> = _showLoginSheet.asStateFlow()
@@ -207,7 +221,14 @@ class RamaViewModel @Inject constructor(
                     if (dept.isNotBlank()) {
                         loadMyProgramLatest(dept)
                     } else {
-                        _homeState.update { it.copy(myProgramItems = emptyList(), myProgramError = false) }
+                        cancelMyProgramRequest()
+                        _homeState.update {
+                            it.copy(
+                                myProgramItems = emptyList(),
+                                isMyProgramLoading = false,
+                                myProgramError = false
+                            )
+                        }
                     }
                 }
         }
@@ -216,18 +237,31 @@ class RamaViewModel @Inject constructor(
                 if (st is AuthState.Authenticated) {
                     loadAccountDashboard()
                 } else {
-                    _accountState.update { it.copy(profile = null, deposits = emptyList(), dashboardError = null) }
+                    dashboardRequestGeneration++
+                    dashboardJob?.cancel()
+                    dashboardJob = null
+                    _accountState.update {
+                        it.copy(
+                            isLoadingDashboard = false,
+                            profile = null,
+                            deposits = emptyList(),
+                            dashboardError = null
+                        )
+                    }
                 }
             }
         }
     }
 
     fun refreshHome(force: Boolean = false) {
-        viewModelScope.launch {
+        val request = ++homeRequestGeneration
+        homeJob?.cancel()
+        homeJob = viewModelScope.launch {
             _homeState.update { it.copy(isLoading = true, errorMessage = null) }
             val latestRes = repository.fetchLatestItems(forceRefresh = force)
+            if (request != homeRequestGeneration) return@launch
             latestRes.onSuccess { list ->
-                _homeState.update { it.copy(isLoading = false, latestItems = list) }
+                _homeState.update { it.copy(isLoading = false, latestItems = list, errorMessage = null) }
             }.onFailure { err ->
                 _homeState.update {
                     it.copy(
@@ -241,16 +275,27 @@ class RamaViewModel @Inject constructor(
                 val dept = settings.value.myDepartmentFilter
                 if (dept.isNotBlank()) loadMyProgramLatest(dept)
             }
+        }
+        refreshHomeStats()
+    }
 
-            // Load IRStats2 gracefully without blocking or showing error banners if server is slow
-            launch {
-                repository.fetchTopDownloaded().onSuccess { stats ->
-                    if (stats.isNotEmpty()) _homeState.update { it.copy(topDownloaded = stats) }
+    private fun refreshHomeStats() {
+        val downloadsRequest = ++topDownloadedGeneration
+        topDownloadedJob?.cancel()
+        topDownloadedJob = viewModelScope.launch {
+            repository.fetchTopDownloaded().onSuccess { stats ->
+                if (downloadsRequest == topDownloadedGeneration && stats.isNotEmpty()) {
+                    _homeState.update { it.copy(topDownloaded = stats) }
                 }
             }
-            launch {
-                repository.fetchTopAuthors().onSuccess { authors ->
-                    if (authors.isNotEmpty()) _homeState.update { it.copy(topAuthors = authors) }
+        }
+
+        val authorsRequest = ++topAuthorsGeneration
+        topAuthorsJob?.cancel()
+        topAuthorsJob = viewModelScope.launch {
+            repository.fetchTopAuthors().onSuccess { authors ->
+                if (authorsRequest == topAuthorsGeneration && authors.isNotEmpty()) {
+                    _homeState.update { it.copy(topAuthors = authors) }
                 }
             }
         }
@@ -261,15 +306,25 @@ class RamaViewModel @Inject constructor(
         if (dept.isNotBlank()) loadMyProgramLatest(dept)
     }
 
+    private fun cancelMyProgramRequest() {
+        myProgramRequestGeneration++
+        myProgramJob?.cancel()
+        myProgramJob = null
+    }
+
     private fun loadMyProgramLatest(departmentFilter: String) {
-        viewModelScope.launch {
+        val request = ++myProgramRequestGeneration
+        myProgramJob?.cancel()
+        myProgramJob = viewModelScope.launch {
             _homeState.update { it.copy(isMyProgramLoading = true, myProgramError = false) }
-            repository.search(
+            val result = repository.search(
                 SearchQuery(
                     departmentFilterValue = departmentFilter,
                     order = "-date/creators_name/title"
                 )
-            ).onSuccess { page ->
+            )
+            if (request != myProgramRequestGeneration) return@launch
+            result.onSuccess { page ->
                 _homeState.update {
                     it.copy(isMyProgramLoading = false, myProgramItems = page.items.take(5), myProgramError = false)
                 }
@@ -659,6 +714,11 @@ class RamaViewModel @Inject constructor(
         pinOffline: Boolean,
         isGuide: Boolean = false
     ) {
+        if (documentDownloadJob?.isActive == true) {
+            _toastEvents.tryEmit("Tunggu proses PDF yang sedang berjalan selesai.")
+            return
+        }
+
         if (doc.isRestricted && authState.value is AuthState.Guest) {
             pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
             _showLoginSheet.value = true
@@ -666,45 +726,49 @@ class RamaViewModel @Inject constructor(
             return
         }
 
-        viewModelScope.launch {
-            _detailState.update {
-                it.copy(activeDownloadDocId = doc.docId, downloadProgress = DownloadProgress(0L, doc.filesizeBytes))
-            }
-            val result = repository.preparePdfFile(
-                eprintId = eprintId,
-                itemTitle = itemTitle,
-                doc = doc,
-                pinOffline = pinOffline,
-                isGuide = isGuide,
-                onProgress = { prog ->
-                    _detailState.update { it.copy(downloadProgress = prog) }
+        documentDownloadJob = viewModelScope.launch {
+            try {
+                _detailState.update {
+                    it.copy(activeDownloadDocId = doc.docId, downloadProgress = DownloadProgress(0L, doc.filesizeBytes))
                 }
-            )
-            _detailState.update { it.copy(activeDownloadDocId = null, downloadProgress = null) }
-
-            result.onSuccess { file ->
-                refreshStorageMetrics()
-                if (pinOffline) {
-                    _toastEvents.tryEmit("${doc.filename} tersimpan untuk baca offline.")
-                }
-                val savedLast = (repository.getSavedLastPage(eprintId) - 1).coerceAtLeast(0)
-                _openPdfEvents.tryEmit(
-                    OpenPdfRequest(
-                        eprintId = eprintId,
-                        docId = doc.docId,
-                        itemTitle = itemTitle,
-                        filename = doc.filename,
-                        filePath = file.absolutePath,
-                        isRestricted = doc.isRestricted,
-                        initialPage = savedLast
-                    )
+                val result = repository.preparePdfFile(
+                    eprintId = eprintId,
+                    itemTitle = itemTitle,
+                    doc = doc,
+                    pinOffline = pinOffline,
+                    isGuide = isGuide,
+                    onProgress = { prog ->
+                        _detailState.update { it.copy(downloadProgress = prog) }
+                    }
                 )
-            }.onFailure { err ->
-                if (err is AuthRequiredException) {
-                    pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
-                    _showLoginSheet.value = true
+
+                result.onSuccess { file ->
+                    refreshStorageMetrics()
+                    if (pinOffline) {
+                        _toastEvents.tryEmit("${doc.filename} tersimpan untuk baca offline.")
+                    }
+                    val savedLast = (repository.getSavedLastPage(eprintId) - 1).coerceAtLeast(0)
+                    _openPdfEvents.tryEmit(
+                        OpenPdfRequest(
+                            eprintId = eprintId,
+                            docId = doc.docId,
+                            itemTitle = itemTitle,
+                            filename = doc.filename,
+                            filePath = file.absolutePath,
+                            isRestricted = doc.isRestricted,
+                            initialPage = savedLast
+                        )
+                    )
+                }.onFailure { err ->
+                    if (err is AuthRequiredException) {
+                        pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
+                        _showLoginSheet.value = true
+                    }
+                    _toastEvents.tryEmit(err.message ?: "Gagal membuka berkas PDF.")
                 }
-                _toastEvents.tryEmit(err.message ?: "Gagal membuka berkas PDF.")
+            } finally {
+                _detailState.update { it.copy(activeDownloadDocId = null, downloadProgress = null) }
+                documentDownloadJob = null
             }
         }
     }
@@ -786,68 +850,74 @@ class RamaViewModel @Inject constructor(
 
     fun dismissLoginSheet() {
         _showLoginSheet.value = false
+        pendingRestrictedPdf = null
     }
 
     fun login(username: String, password: String) {
-        viewModelScope.launch {
+        if (loginJob?.isActive == true || _accountState.value.isLoggingIn) return
+        loginJob = viewModelScope.launch {
             _accountState.update { it.copy(isLoggingIn = true, loginError = null) }
-            repository.login(username, password)
-                .onSuccess { profile ->
-                    _accountState.update { it.copy(isLoggingIn = false, profile = profile, loginError = null) }
-                    _showLoginSheet.value = false
-                    _toastEvents.tryEmit("Selamat datang, ${profile.fullName.ifBlank { profile.username }}")
-                    val pending = pendingRestrictedPdf
-                    if (pending != null) {
-                        pendingRestrictedPdf = null
-                        openOrDownloadDocument(
-                            eprintId = pending.eprintId,
-                            itemTitle = pending.itemTitle,
-                            doc = pending.doc,
-                            pinOffline = pending.pinOffline
-                        )
-                    }
+            val result = authMutationMutex.withLock { repository.login(username, password) }
+            result.onSuccess { profile ->
+                _accountState.update { it.copy(isLoggingIn = false, profile = profile, loginError = null) }
+                _showLoginSheet.value = false
+                _toastEvents.tryEmit("Selamat datang, ${profile.fullName.ifBlank { profile.username }}")
+                val pending = pendingRestrictedPdf
+                if (pending != null) {
+                    pendingRestrictedPdf = null
+                    openOrDownloadDocument(
+                        eprintId = pending.eprintId,
+                        itemTitle = pending.itemTitle,
+                        doc = pending.doc,
+                        pinOffline = pending.pinOffline
+                    )
                 }
-                .onFailure { err ->
-                    val msg = if (err is AuthRequiredException) {
-                        "Username atau kata sandi RAMA Unimal salah."
-                    } else {
-                        err.message ?: "Gagal masuk ke RAMA Unimal."
-                    }
-                    _accountState.update { it.copy(isLoggingIn = false, loginError = msg) }
+            }.onFailure { err ->
+                val msg = if (err is AuthRequiredException) {
+                    "Username atau kata sandi RAMA Unimal salah."
+                } else {
+                    err.message ?: "Gagal masuk ke RAMA Unimal."
                 }
+                _accountState.update { it.copy(isLoggingIn = false, loginError = msg) }
+            }
         }
     }
 
     fun logout() {
+        loginJob?.cancel()
         viewModelScope.launch {
-            repository.logout()
+            authMutationMutex.withLock { repository.logout() }
             pendingRestrictedPdf = null
+            _showLoginSheet.value = false
+            _accountState.update { it.copy(isLoggingIn = false) }
             _toastEvents.tryEmit("Berhasil keluar. Aplikasi kini berjalan dalam Mode Tamu.")
         }
     }
 
     fun loadAccountDashboard() {
         if (authState.value is AuthState.Guest) return
-        viewModelScope.launch {
+        val request = ++dashboardRequestGeneration
+        dashboardJob?.cancel()
+        dashboardJob = viewModelScope.launch {
             _accountState.update { it.copy(isLoadingDashboard = true, dashboardError = null) }
-            repository.fetchUserDashboard()
-                .onSuccess { (profile, deposits) ->
-                    _accountState.update {
-                        it.copy(
-                            isLoadingDashboard = false,
-                            profile = profile ?: it.profile,
-                            deposits = deposits
-                        )
-                    }
+            val result = repository.fetchUserDashboard()
+            if (request != dashboardRequestGeneration || authState.value is AuthState.Guest) return@launch
+            result.onSuccess { (profile, deposits) ->
+                _accountState.update {
+                    it.copy(
+                        isLoadingDashboard = false,
+                        profile = profile ?: it.profile,
+                        deposits = deposits
+                    )
                 }
-                .onFailure { err ->
-                    _accountState.update {
-                        it.copy(
-                            isLoadingDashboard = false,
-                            dashboardError = err.message ?: "Gagal memuat status unggah mandiri."
-                        )
-                    }
+            }.onFailure { err ->
+                _accountState.update {
+                    it.copy(
+                        isLoadingDashboard = false,
+                        dashboardError = err.message ?: "Gagal memuat status unggah mandiri."
+                    )
                 }
+            }
         }
     }
 

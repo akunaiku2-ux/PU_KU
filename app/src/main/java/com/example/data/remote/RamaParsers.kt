@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.net.Uri
 import android.util.Xml
 import com.example.domain.model.AuthorEntry
 import com.example.domain.model.DepositItem
@@ -78,7 +79,9 @@ object RamaParsers {
             else -> return emptyList()
         }
         return array.mapNotNull { el ->
-            runCatching { parseEprintJsonObject(el.jsonObject) }.getOrNull()
+            runCatching { parseEprintJsonObject(el.jsonObject) }
+                .getOrNull()
+                ?.takeIf { it.eprintId > 0 }
         }
     }
 
@@ -89,7 +92,9 @@ object RamaParsers {
             is JsonArray -> root.firstOrNull()?.jsonObject
             else -> null
         } ?: return null
-        return runCatching { parseEprintJsonObject(obj) }.getOrNull()
+        return runCatching { parseEprintJsonObject(obj) }
+            .getOrNull()
+            ?.takeIf { it.eprintId > 0 }
     }
 
     private fun parseEprintJsonObject(obj: JsonObject): EprintItem {
@@ -134,9 +139,16 @@ object RamaParsers {
             deptRaw
         }
 
+        val usedDocIds = mutableSetOf<Int>()
         val docs = (obj["documents"] as? JsonArray).orEmpty().mapIndexedNotNull { idx, d ->
             val dObj = d as? JsonObject ?: return@mapIndexedNotNull null
-            val docId = dObj["docid"].asIntOrZero()
+            val rawDocId = dObj["docid"].asIntOrZero()
+            var docId = rawDocId
+            if (docId <= 0 || docId in usedDocIds) {
+                docId = (idx + 1).coerceAtLeast(1)
+                while (docId in usedDocIds) docId++
+            }
+            usedDocIds += docId
             val pos = dObj["pos"].asIntOrZero().let { if (it > 0) it else idx + 1 }
             val files = (dObj["files"] as? JsonArray).orEmpty()
             val firstFile = files.firstOrNull() as? JsonObject
@@ -145,8 +157,7 @@ object RamaParsers {
             val mime = firstFile?.get("mime_type").asText().ifBlank { "application/pdf" }
             val fileUri = firstFile?.get("uri").asText()
                 .ifBlank {
-                    val encodedName = filename.replace(" ", "%20")
-                    "$BASE_URL/id/eprint/$eprintId/$pos/$encodedName"
+                    "$BASE_URL/id/eprint/$eprintId/$pos/${Uri.encode(filename)}"
                 }
             val secStr = dObj["security"].asText()
             val security = if (secStr.equals("validuser", true) || secStr.equals("staffonly", true)) {

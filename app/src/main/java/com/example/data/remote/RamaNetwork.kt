@@ -39,7 +39,8 @@ class AuthHeaderInterceptor(
         val original = chain.request()
         val header = credentialStore.getBasicAuthHeader()
         val req = if (!header.isNullOrBlank() &&
-            original.url.host.equals("rama.unimal.ac.id", ignoreCase = true) &&
+            original.url.isHttps &&
+            original.url.host.equals(RamaApiClient.BASE_HOST, ignoreCase = true) &&
             original.header("Authorization") == null
         ) {
             original.newBuilder()
@@ -60,10 +61,15 @@ class AutoReloginAuthenticator(
     private val credentialStore: CredentialStore
 ) : Authenticator {
     override fun authenticate(route: Route?, response: Response): Request? {
+        val request = response.request
+        // Never re-send credentials after a cross-host or insecure redirect.
+        if (!request.url.isHttps || !request.url.host.equals(RamaApiClient.BASE_HOST, ignoreCase = true)) {
+            return null
+        }
         if (responseCount(response) >= 2) return null
         val freshHeader = credentialStore.getBasicAuthHeader() ?: return null
-        if (response.request.header("Authorization") == freshHeader) return null
-        return response.request.newBuilder()
+        if (request.header("Authorization") == freshHeader) return null
+        return request.newBuilder()
             .header("Authorization", freshHeader)
             .build()
     }
@@ -135,10 +141,15 @@ class RamaApiClient @Inject constructor(
             .url(url)
             .header("User-Agent", USER_AGENT)
             .get()
-        if (!customBasicAuth.isNullOrBlank()) {
-            builder.header("Authorization", customBasicAuth)
+        val request = builder.build()
+        val authenticatedRequest = if (!customBasicAuth.isNullOrBlank() &&
+            request.url.isHttps && request.url.host.equals(BASE_HOST, ignoreCase = true)
+        ) {
+            request.newBuilder().header("Authorization", customBasicAuth).build()
+        } else {
+            request
         }
-        okHttpClient.newCall(builder.build()).execute().use { resp ->
+        okHttpClient.newCall(authenticatedRequest).execute().use { resp ->
             if (resp.code == 401) throw AuthRequiredException()
             if (!resp.isSuccessful) throw IOException("Server RAMA merespons HTTP ${resp.code}")
             resp.body?.string() ?: throw IOException("Respons kosong dari server")
@@ -214,20 +225,25 @@ class RamaApiClient @Inject constructor(
                         }
 
                         FileOutputStream(tempFile).use { output ->
-                            output.write(prefix, 0, prefixSize)
-                            var readSoFar = prefixSize.toLong()
-                            onProgress(DownloadProgress(readSoFar, total))
-
-                            val buffer = ByteArray(8192)
-                            while (true) {
-                                val n = input.read(buffer)
-                                if (n == -1) break
-                                output.write(buffer, 0, n)
-                                readSoFar += n
+                            val partLock = output.channel.lock()
+                            try {
+                                output.write(prefix, 0, prefixSize)
+                                var readSoFar = prefixSize.toLong()
                                 onProgress(DownloadProgress(readSoFar, total))
+
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    val n = input.read(buffer)
+                                    if (n == -1) break
+                                    output.write(buffer, 0, n)
+                                    readSoFar += n
+                                    onProgress(DownloadProgress(readSoFar, total))
+                                }
+                                output.flush()
+                                output.fd.sync()
+                            } finally {
+                                partLock.release()
                             }
-                            output.flush()
-                            output.fd.sync()
                         }
                     }
                 }
@@ -304,7 +320,8 @@ class RamaApiClient @Inject constructor(
     }
 
     companion object {
-        const val BASE_URL = "https://rama.unimal.ac.id"
+        const val BASE_HOST = "rama.unimal.ac.id"
+        const val BASE_URL = "https://$BASE_HOST"
         private const val DOWNLOAD_LOCK_STRIPES = 32
         private const val PDF_HEADER_SCAN_BYTES = 1024
         private val PDF_MAGIC = "%PDF-".toByteArray(Charsets.US_ASCII)

@@ -27,6 +27,7 @@ import com.example.data.local.SearchHistoryEntity
 import com.example.data.local.UserSettings
 import com.example.domain.model.AuthorEntry
 import com.example.domain.model.DepositItem
+import com.example.domain.model.FacultyGroup
 import com.example.domain.model.DivisionNode
 import com.example.domain.model.DocSecurity
 import com.example.domain.model.EprintDocument
@@ -340,6 +341,44 @@ class RamaUiCujRobolectricTest {
 
         composeRule.onNodeWithText("Bagus, Andi").performClick()
         assertEquals("Bagus_Andi.html", openedAuthor?.href)
+    }
+
+    @Test
+    fun facultyMenu_expandsAndOpensAProgram() {
+        var openedProgram: DivisionNode? = null
+        val faculty = FacultyGroup(
+            slug = "TEST/",
+            name = "Fakultas Teknik",
+            programs = listOf(ProgramCatalog.programs.first())
+        )
+        val state = BrowseUiState(facultyGroups = listOf(faculty))
+
+        composeRule.setContent {
+            RamaTheme(reduceMotion = true) {
+                BrowseAndSearchScreen(
+                    state = state,
+                    searchHistory = emptyList(),
+                    onSelectPillar = {},
+                    onRunSearch = {},
+                    onExitSearch = {},
+                    onDeleteHistory = {},
+                    onClearHistory = {},
+                    onOpenDivision = { program, _, _ -> openedProgram = program },
+                    onOpenYear = { _, _ -> },
+                    onOpenSubject = { _, _ -> },
+                    onSelectAuthorLetter = { _, _ -> },
+                    onOpenAuthor = {},
+                    onPaginateDrill = {},
+                    onRetryDrill = {},
+                    onCloseDrill = {},
+                    onOpenItem = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("faculty_TEST").performClick()
+        composeRule.onNodeWithText(faculty.programs.first().name).performScrollTo().performClick()
+        assertEquals(faculty.programs.first().code, openedProgram?.code)
     }
 
     @Test
