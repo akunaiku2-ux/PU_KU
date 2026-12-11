@@ -247,15 +247,23 @@ class RamaApiClient @Inject constructor(
 
         // POSIX rename atomically replaces the destination. The temp is deliberately created beside
         // the target so both paths are on the same filesystem; minSdk 24 supports android.system.Os.
+        var renameFailure: Exception? = null
         try {
             Os.rename(tempFile.absolutePath, targetFile.absolutePath)
         } catch (error: ErrnoException) {
-            throw IOException("Tidak dapat menyimpan PDF secara aman.", error)
+            renameFailure = error
         } catch (error: SecurityException) {
-            throw IOException("Tidak dapat menyimpan PDF secara aman.", error)
+            renameFailure = error
         }
 
-        // Successful same-filesystem rename publishes the fully synced, non-empty source file.
+        // Some JVM filesystem shims report Os.rename success without moving the file. If the source
+        // remains, retry via same-filesystem File.renameTo; never delete the current target first.
+        if (tempFile.exists() && !tempFile.renameTo(targetFile)) {
+            throw IOException("Tidak dapat menyimpan PDF secara aman.", renameFailure)
+        }
+        if (tempFile.exists() || !targetFile.isFile || targetFile.length() == 0L) {
+            throw IOException("PDF gagal disimpan ke penyimpanan perangkat.", renameFailure)
+        }
         targetFile.setLastModified(System.currentTimeMillis())
     }
 
