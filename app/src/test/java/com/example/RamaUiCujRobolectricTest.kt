@@ -27,6 +27,7 @@ import com.example.data.local.SearchHistoryEntity
 import com.example.data.local.UserSettings
 import com.example.domain.model.AuthorEntry
 import com.example.domain.model.DepositItem
+import com.example.domain.model.FacultyGroup
 import com.example.domain.model.DivisionNode
 import com.example.domain.model.DocSecurity
 import com.example.domain.model.EprintDocument
@@ -343,6 +344,44 @@ class RamaUiCujRobolectricTest {
     }
 
     @Test
+    fun facultyMenu_expandsAndOpensAProgram() {
+        var openedProgram: DivisionNode? = null
+        val faculty = FacultyGroup(
+            slug = "TEST/",
+            name = "Fakultas Teknik",
+            programs = listOf(ProgramCatalog.programs.first())
+        )
+        val state = BrowseUiState(facultyGroups = listOf(faculty))
+
+        composeRule.setContent {
+            RamaTheme(reduceMotion = true) {
+                BrowseAndSearchScreen(
+                    state = state,
+                    searchHistory = emptyList(),
+                    onSelectPillar = {},
+                    onRunSearch = {},
+                    onExitSearch = {},
+                    onDeleteHistory = {},
+                    onClearHistory = {},
+                    onOpenDivision = { program, _, _ -> openedProgram = program },
+                    onOpenYear = { _, _ -> },
+                    onOpenSubject = { _, _ -> },
+                    onSelectAuthorLetter = { _, _ -> },
+                    onOpenAuthor = {},
+                    onPaginateDrill = {},
+                    onRetryDrill = {},
+                    onCloseDrill = {},
+                    onOpenItem = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("faculty_TEST").performClick()
+        composeRule.onNodeWithText(faculty.programs.first().name).performScrollTo().performClick()
+        assertEquals(faculty.programs.first().code, openedProgram?.code)
+    }
+
+    @Test
     fun browseYears_bypass2000BadgeAndRetryWork() {
         var retriedDrill = false
         val errorDrill = BrowseUiState(
@@ -438,6 +477,29 @@ class RamaUiCujRobolectricTest {
         val copied = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
         assertTrue(copied.contains("@mastersthesis{rama_unimal_99001"))
         assertTrue(toasts.any { it.contains("BibTeX") })
+    }
+
+    @Test
+    fun itemDetailScreen_doesNotShowMetadataFromAnotherRoute() {
+        composeRule.setContent {
+            RamaTheme(reduceMotion = true) {
+                ItemDetailScreen(
+                    eprintId = 99002,
+                    state = DetailUiState(item = sampleItem, eprintId = sampleItem.eprintId),
+                    isBookmarked = false,
+                    downloadedDocs = emptyList(),
+                    onBack = {},
+                    onRetry = {},
+                    onToggleBookmark = {},
+                    onOpenDocument = { _, _, _ -> },
+                    onAuthorClick = {},
+                    onKeywordClick = {},
+                    onCitationCopied = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Memuat metadata & daftar dokumen…").assertIsDisplayed()
     }
 
     @Test

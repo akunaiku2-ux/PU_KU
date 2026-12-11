@@ -32,6 +32,7 @@ import com.example.domain.model.SubjectNode
 import com.example.domain.model.UserProfile
 import com.example.domain.model.YearBucket
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import javax.inject.Inject
 
@@ -97,7 +99,8 @@ data class DetailUiState(
     val item: EprintItem? = null,
     val errorMessage: String? = null,
     val activeDownloadDocId: Int? = null,
-    val downloadProgress: DownloadProgress? = null
+    val downloadProgress: DownloadProgress? = null,
+    val eprintId: Int? = null
 )
 
 @Immutable
@@ -151,15 +154,47 @@ class RamaViewModel @Inject constructor(
 
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+    private var homeJob: Job? = null
+    private var homeRequestGeneration = 0L
+    private var myProgramJob: Job? = null
+    private var myProgramRequestGeneration = 0L
+    private var topDownloadedJob: Job? = null
+    private var topDownloadedGeneration = 0L
+    private var topAuthorsJob: Job? = null
+    private var topAuthorsGeneration = 0L
 
     private val _browseState = MutableStateFlow(BrowseUiState())
     val browseState: StateFlow<BrowseUiState> = _browseState.asStateFlow()
+    private var searchJob: Job? = null
+    private var searchRequestGeneration = 0L
+    private var browseJob: Job? = null
+    private var browseRequestGeneration = 0L
+
+    private fun startBrowseRequest(): Long {
+        browseJob?.cancel()
+        browseRequestGeneration += 1
+        return browseRequestGeneration
+    }
+
+    private fun cancelBrowseRequest() {
+        browseRequestGeneration += 1
+        browseJob?.cancel()
+        browseJob = null
+    }
 
     private val _detailState = MutableStateFlow(DetailUiState())
     val detailState: StateFlow<DetailUiState> = _detailState.asStateFlow()
+    private var detailLoadJob: Job? = null
+    private var detailRequestGeneration = 0L
 
     private val _accountState = MutableStateFlow(AccountUiState())
     val accountState: StateFlow<AccountUiState> = _accountState.asStateFlow()
+    private var dashboardJob: Job? = null
+    private var dashboardRequestGeneration = 0L
+    private var loginJob: Job? = null
+    private val authMutationMutex = kotlinx.coroutines.sync.Mutex()
+    private var documentDownloadJob: Job? = null
+    private var pinPdfJob: Job? = null
 
     private val _showLoginSheet = MutableStateFlow(false)
     val showLoginSheet: StateFlow<Boolean> = _showLoginSheet.asStateFlow()
@@ -187,7 +222,14 @@ class RamaViewModel @Inject constructor(
                     if (dept.isNotBlank()) {
                         loadMyProgramLatest(dept)
                     } else {
-                        _homeState.update { it.copy(myProgramItems = emptyList(), myProgramError = false) }
+                        cancelMyProgramRequest()
+                        _homeState.update {
+                            it.copy(
+                                myProgramItems = emptyList(),
+                                isMyProgramLoading = false,
+                                myProgramError = false
+                            )
+                        }
                     }
                 }
         }
@@ -196,18 +238,31 @@ class RamaViewModel @Inject constructor(
                 if (st is AuthState.Authenticated) {
                     loadAccountDashboard()
                 } else {
-                    _accountState.update { it.copy(profile = null, deposits = emptyList(), dashboardError = null) }
+                    dashboardRequestGeneration++
+                    dashboardJob?.cancel()
+                    dashboardJob = null
+                    _accountState.update {
+                        it.copy(
+                            isLoadingDashboard = false,
+                            profile = null,
+                            deposits = emptyList(),
+                            dashboardError = null
+                        )
+                    }
                 }
             }
         }
     }
 
     fun refreshHome(force: Boolean = false) {
-        viewModelScope.launch {
+        val request = ++homeRequestGeneration
+        homeJob?.cancel()
+        homeJob = viewModelScope.launch {
             _homeState.update { it.copy(isLoading = true, errorMessage = null) }
             val latestRes = repository.fetchLatestItems(forceRefresh = force)
+            if (request != homeRequestGeneration) return@launch
             latestRes.onSuccess { list ->
-                _homeState.update { it.copy(isLoading = false, latestItems = list) }
+                _homeState.update { it.copy(isLoading = false, latestItems = list, errorMessage = null) }
             }.onFailure { err ->
                 _homeState.update {
                     it.copy(
@@ -221,16 +276,27 @@ class RamaViewModel @Inject constructor(
                 val dept = settings.value.myDepartmentFilter
                 if (dept.isNotBlank()) loadMyProgramLatest(dept)
             }
+        }
+        refreshHomeStats()
+    }
 
-            // Load IRStats2 gracefully without blocking or showing error banners if server is slow
-            launch {
-                repository.fetchTopDownloaded().onSuccess { stats ->
-                    if (stats.isNotEmpty()) _homeState.update { it.copy(topDownloaded = stats) }
+    private fun refreshHomeStats() {
+        val downloadsRequest = ++topDownloadedGeneration
+        topDownloadedJob?.cancel()
+        topDownloadedJob = viewModelScope.launch {
+            repository.fetchTopDownloaded().onSuccess { stats ->
+                if (downloadsRequest == topDownloadedGeneration && stats.isNotEmpty()) {
+                    _homeState.update { it.copy(topDownloaded = stats) }
                 }
             }
-            launch {
-                repository.fetchTopAuthors().onSuccess { authors ->
-                    if (authors.isNotEmpty()) _homeState.update { it.copy(topAuthors = authors) }
+        }
+
+        val authorsRequest = ++topAuthorsGeneration
+        topAuthorsJob?.cancel()
+        topAuthorsJob = viewModelScope.launch {
+            repository.fetchTopAuthors().onSuccess { authors ->
+                if (authorsRequest == topAuthorsGeneration && authors.isNotEmpty()) {
+                    _homeState.update { it.copy(topAuthors = authors) }
                 }
             }
         }
@@ -241,15 +307,25 @@ class RamaViewModel @Inject constructor(
         if (dept.isNotBlank()) loadMyProgramLatest(dept)
     }
 
+    private fun cancelMyProgramRequest() {
+        myProgramRequestGeneration++
+        myProgramJob?.cancel()
+        myProgramJob = null
+    }
+
     private fun loadMyProgramLatest(departmentFilter: String) {
-        viewModelScope.launch {
+        val request = ++myProgramRequestGeneration
+        myProgramJob?.cancel()
+        myProgramJob = viewModelScope.launch {
             _homeState.update { it.copy(isMyProgramLoading = true, myProgramError = false) }
-            repository.search(
+            val result = repository.search(
                 SearchQuery(
                     departmentFilterValue = departmentFilter,
                     order = "-date/creators_name/title"
                 )
-            ).onSuccess { page ->
+            )
+            if (request != myProgramRequestGeneration) return@launch
+            result.onSuccess { page ->
                 _homeState.update {
                     it.copy(isMyProgramLoading = false, myProgramItems = page.items.take(5), myProgramError = false)
                 }
@@ -293,10 +369,19 @@ class RamaViewModel @Inject constructor(
     // --- Browse & Search ---
 
     fun selectBrowsePillar(pillar: BrowsePillar) {
+        cancelBrowseRequest()
+        searchRequestGeneration++
+        searchJob?.cancel()
+        searchJob = null
         _browseState.update {
             it.copy(
                 activePillar = pillar,
                 isSearchMode = false,
+                searchQuery = SearchQuery(),
+                searchResult = null,
+                isSearching = false,
+                searchError = null,
+                isBrowseLoading = false,
                 drillTitle = null,
                 drillItems = emptyList(),
                 drillPage = null,
@@ -317,37 +402,47 @@ class RamaViewModel @Inject constructor(
     }
 
     private fun loadFacultyCounts() {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             repository.fetchDivisionLiveCounts().onSuccess { counts ->
-                _browseState.update {
-                    it.copy(facultyGroups = ProgramCatalog.groupedByFaculty(counts))
+                if (request == browseRequestGeneration) {
+                    _browseState.update { it.copy(facultyGroups = ProgramCatalog.groupedByFaculty(counts)) }
                 }
             }
         }
     }
 
     fun loadYears() {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update { it.copy(isBrowseLoading = true, browseError = null) }
-            repository.fetchYears()
+            val result = repository.fetchYears()
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { list -> _browseState.update { it.copy(isBrowseLoading = false, years = list) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun loadSubjects() {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update { it.copy(isBrowseLoading = true, browseError = null) }
-            repository.fetchSubjects()
+            val result = repository.fetchSubjects()
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { list -> _browseState.update { it.copy(isBrowseLoading = false, subjects = list) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun loadCreators(indexHref: String, label: String = "A") {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update { it.copy(isBrowseLoading = true, browseError = null, selectedAuthorLetter = label) }
-            repository.fetchCreators(indexHref)
+            val result = repository.fetchCreators(indexHref)
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { (letters, list) ->
                     _browseState.update {
                         it.copy(
@@ -357,12 +452,13 @@ class RamaViewModel @Inject constructor(
                         )
                     }
                 }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openDivision(program: DivisionNode, year: String = "", offset: Int = 0) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = "${program.code} • ${program.name}",
@@ -377,18 +473,17 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = null
                 )
             }
-            repository.fetchDivisionPage(program, year, offset)
-                .onSuccess { page ->
-                    _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) }
-                }
-                .onFailure { e ->
-                    _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) }
-                }
+            val result = repository.fetchDivisionPage(program, year, offset)
+            if (request != browseRequestGeneration) return@launch
+            result
+                .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openYear(year: String, offset: Int = 0) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = "Koleksi Tahun $year",
@@ -403,18 +498,17 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = null
                 )
             }
-            repository.fetchItemsByYear(year, offset)
-                .onSuccess { page ->
-                    _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) }
-                }
-                .onFailure { e ->
-                    _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) }
-                }
+            val result = repository.fetchItemsByYear(year, offset)
+            if (request != browseRequestGeneration) return@launch
+            result
+                .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openSubject(node: SubjectNode, offset: Int = 0) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = node.title,
@@ -429,14 +523,17 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = null
                 )
             }
-            repository.fetchSubjectPage(node, offset)
+            val result = repository.fetchSubjectPage(node, offset)
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { page -> _browseState.update { it.copy(isBrowseLoading = false, drillPage = page) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
     fun openAuthor(entry: AuthorEntry) {
-        viewModelScope.launch {
+        val request = startBrowseRequest()
+        browseJob = viewModelScope.launch {
             _browseState.update {
                 it.copy(
                     drillTitle = "Karya: ${entry.name}",
@@ -451,9 +548,11 @@ class RamaViewModel @Inject constructor(
                     activeDrillAuthor = entry
                 )
             }
-            repository.fetchCreatorItems(entry.href)
+            val result = repository.fetchCreatorItems(entry.href)
+            if (request != browseRequestGeneration) return@launch
+            result
                 .onSuccess { items -> _browseState.update { it.copy(isBrowseLoading = false, drillItems = items) } }
-                .onFailure { e -> _browseState.update { it.copy(isBrowseLoading = false, browseError = e.message) } }
+                .onFailure { error -> _browseState.update { it.copy(isBrowseLoading = false, browseError = error.message) } }
         }
     }
 
@@ -477,8 +576,10 @@ class RamaViewModel @Inject constructor(
     }
 
     fun closeDrillDown() {
+        cancelBrowseRequest()
         _browseState.update {
             it.copy(
+                isBrowseLoading = false,
                 drillTitle = null,
                 drillItems = emptyList(),
                 drillPage = null,
@@ -493,31 +594,37 @@ class RamaViewModel @Inject constructor(
     }
 
     fun runSearch(query: SearchQuery) {
-        viewModelScope.launch {
-            _browseState.update {
-                it.copy(
-                    isSearchMode = true,
-                    searchQuery = query,
-                    isSearching = true,
-                    searchError = null,
-                    drillTitle = null,
-                    drillItems = emptyList(),
-                    drillPage = null
-                )
-            }
+        cancelBrowseRequest()
+        val request = ++searchRequestGeneration
+        searchJob?.cancel()
+        _browseState.update {
+            it.copy(
+                isSearchMode = true,
+                searchQuery = query,
+                isSearching = true,
+                isBrowseLoading = false,
+                searchError = null,
+                drillTitle = null,
+                drillItems = emptyList(),
+                drillPage = null
+            )
+        }
+        searchJob = viewModelScope.launch {
             val hist = query.keyword.ifBlank { query.title }.ifBlank { query.author }
             if (hist.isNotBlank() && query.offset == 0) {
                 repository.recordSearchHistory(hist)
             }
-            repository.search(query)
+            val result = repository.search(query)
+            if (request != searchRequestGeneration) return@launch
+            result
                 .onSuccess { page ->
                     _browseState.update { it.copy(isSearching = false, searchResult = page) }
                 }
-                .onFailure { e ->
+                .onFailure { error ->
                     _browseState.update {
                         it.copy(
                             isSearching = false,
-                            searchError = e.message ?: "Pencarian gagal."
+                            searchError = error.message ?: "Pencarian gagal."
                         )
                     }
                 }
@@ -525,10 +632,16 @@ class RamaViewModel @Inject constructor(
     }
 
     fun exitSearchMode() {
+        searchRequestGeneration++
+        searchJob?.cancel()
+        searchJob = null
         _browseState.update {
             it.copy(
                 isSearchMode = false,
+                isSearching = false,
+                isBrowseLoading = false,
                 searchError = null,
+                searchResult = null,
                 searchQuery = SearchQuery()
             )
         }
@@ -548,20 +661,23 @@ class RamaViewModel @Inject constructor(
     // --- Detail, Bookmarks, & Documents ---
 
     fun loadItemDetail(eprintId: Int) {
-        viewModelScope.launch {
-            _detailState.update { DetailUiState(isLoading = true) }
+        val request = ++detailRequestGeneration
+        detailLoadJob?.cancel()
+        _detailState.value = DetailUiState(isLoading = true, eprintId = eprintId)
+        detailLoadJob = viewModelScope.launch {
             repository.fetchItemDetail(eprintId)
                 .onSuccess { item ->
-                    _detailState.update { DetailUiState(isLoading = false, item = item) }
+                    if (request != detailRequestGeneration) return@onSuccess
+                    _detailState.value = DetailUiState(isLoading = false, item = item, eprintId = eprintId)
                     repository.recordReadHistory(item)
                 }
-                .onFailure { e ->
-                    _detailState.update {
-                        DetailUiState(
-                            isLoading = false,
-                            errorMessage = e.message ?: "Gagal memuat detail karya ilmiah."
-                        )
-                    }
+                .onFailure { error ->
+                    if (request != detailRequestGeneration) return@onFailure
+                    _detailState.value = DetailUiState(
+                        isLoading = false,
+                        errorMessage = error.message ?: "Gagal memuat detail karya ilmiah.",
+                        eprintId = eprintId
+                    )
                 }
         }
     }
@@ -599,6 +715,11 @@ class RamaViewModel @Inject constructor(
         pinOffline: Boolean,
         isGuide: Boolean = false
     ) {
+        if (documentDownloadJob?.isActive == true) {
+            _toastEvents.tryEmit("Tunggu proses PDF yang sedang berjalan selesai.")
+            return
+        }
+
         if (doc.isRestricted && authState.value is AuthState.Guest) {
             pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
             _showLoginSheet.value = true
@@ -606,45 +727,49 @@ class RamaViewModel @Inject constructor(
             return
         }
 
-        viewModelScope.launch {
-            _detailState.update {
-                it.copy(activeDownloadDocId = doc.docId, downloadProgress = DownloadProgress(0L, doc.filesizeBytes))
-            }
-            val result = repository.preparePdfFile(
-                eprintId = eprintId,
-                itemTitle = itemTitle,
-                doc = doc,
-                pinOffline = pinOffline,
-                isGuide = isGuide,
-                onProgress = { prog ->
-                    _detailState.update { it.copy(downloadProgress = prog) }
+        documentDownloadJob = viewModelScope.launch {
+            try {
+                _detailState.update {
+                    it.copy(activeDownloadDocId = doc.docId, downloadProgress = DownloadProgress(0L, doc.filesizeBytes))
                 }
-            )
-            _detailState.update { it.copy(activeDownloadDocId = null, downloadProgress = null) }
-
-            result.onSuccess { file ->
-                refreshStorageMetrics()
-                if (pinOffline) {
-                    _toastEvents.tryEmit("${doc.filename} tersimpan untuk baca offline.")
-                }
-                val savedLast = (repository.getSavedLastPage(eprintId) - 1).coerceAtLeast(0)
-                _openPdfEvents.tryEmit(
-                    OpenPdfRequest(
-                        eprintId = eprintId,
-                        docId = doc.docId,
-                        itemTitle = itemTitle,
-                        filename = doc.filename,
-                        filePath = file.absolutePath,
-                        isRestricted = doc.isRestricted,
-                        initialPage = savedLast
-                    )
+                val result = repository.preparePdfFile(
+                    eprintId = eprintId,
+                    itemTitle = itemTitle,
+                    doc = doc,
+                    pinOffline = pinOffline,
+                    isGuide = isGuide,
+                    onProgress = { prog ->
+                        _detailState.update { it.copy(downloadProgress = prog) }
+                    }
                 )
-            }.onFailure { err ->
-                if (err is AuthRequiredException) {
-                    pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
-                    _showLoginSheet.value = true
+
+                result.onSuccess { file ->
+                    refreshStorageMetrics()
+                    if (pinOffline) {
+                        _toastEvents.tryEmit("${doc.filename} tersimpan untuk baca offline.")
+                    }
+                    val savedLast = (repository.getSavedLastPage(eprintId) - 1).coerceAtLeast(0)
+                    _openPdfEvents.tryEmit(
+                        OpenPdfRequest(
+                            eprintId = eprintId,
+                            docId = doc.docId,
+                            itemTitle = itemTitle,
+                            filename = doc.filename,
+                            filePath = file.absolutePath,
+                            isRestricted = doc.isRestricted,
+                            initialPage = savedLast
+                        )
+                    )
+                }.onFailure { err ->
+                    if (err is AuthRequiredException) {
+                        pendingRestrictedPdf = PendingRestrictedPdf(eprintId, itemTitle, doc, pinOffline)
+                        _showLoginSheet.value = true
+                    }
+                    _toastEvents.tryEmit(err.message ?: "Gagal membuka berkas PDF.")
                 }
-                _toastEvents.tryEmit(err.message ?: "Gagal membuka berkas PDF.")
+            } finally {
+                _detailState.update { it.copy(activeDownloadDocId = null, downloadProgress = null) }
+                documentDownloadJob = null
             }
         }
     }
@@ -673,9 +798,13 @@ class RamaViewModel @Inject constructor(
 
     fun deleteOfflinePdf(entity: DownloadedPdfEntity) {
         viewModelScope.launch {
-            repository.deleteOfflinePdf(entity)
+            val result = repository.deleteOfflinePdf(entity)
             refreshStorageMetrics()
-            _toastEvents.tryEmit("${entity.filename} dihapus dari brankas offline.")
+            result.onSuccess {
+                _toastEvents.tryEmit("${entity.filename} dihapus dari brankas offline.")
+            }.onFailure { error ->
+                _toastEvents.tryEmit(error.message ?: "Gagal menghapus PDF offline.")
+            }
         }
     }
 
@@ -687,22 +816,31 @@ class RamaViewModel @Inject constructor(
         currentPath: String,
         isRestricted: Boolean
     ) {
-        viewModelScope.launch {
-            repository.pinLocalPdfOffline(
-                eprintId = eprintId,
-                docId = docId,
-                itemTitle = itemTitle,
-                filename = filename,
-                currentPath = currentPath,
-                isRestricted = isRestricted
-            )
-                .onSuccess {
-                    refreshStorageMetrics()
-                    _toastEvents.tryEmit("$filename tersimpan di Brankas Offline.")
-                }
-                .onFailure { err ->
-                    _toastEvents.tryEmit(err.message ?: "Gagal menyimpan PDF offline.")
-                }
+        if (pinPdfJob?.isActive == true) {
+            _toastEvents.tryEmit("Penyimpanan PDF sedang berlangsung.")
+            return
+        }
+
+        pinPdfJob = viewModelScope.launch {
+            try {
+                repository.pinLocalPdfOffline(
+                    eprintId = eprintId,
+                    docId = docId,
+                    itemTitle = itemTitle,
+                    filename = filename,
+                    currentPath = currentPath,
+                    isRestricted = isRestricted
+                )
+                    .onSuccess {
+                        refreshStorageMetrics()
+                        _toastEvents.tryEmit("$filename tersimpan di Brankas Offline.")
+                    }
+                    .onFailure { err ->
+                        _toastEvents.tryEmit(err.message ?: "Gagal menyimpan PDF offline.")
+                    }
+            } finally {
+                pinPdfJob = null
+            }
         }
     }
 
@@ -726,66 +864,74 @@ class RamaViewModel @Inject constructor(
 
     fun dismissLoginSheet() {
         _showLoginSheet.value = false
+        pendingRestrictedPdf = null
     }
 
     fun login(username: String, password: String) {
-        viewModelScope.launch {
+        if (loginJob?.isActive == true || _accountState.value.isLoggingIn) return
+        loginJob = viewModelScope.launch {
             _accountState.update { it.copy(isLoggingIn = true, loginError = null) }
-            repository.login(username, password)
-                .onSuccess { profile ->
-                    _accountState.update { it.copy(isLoggingIn = false, profile = profile, loginError = null) }
-                    _showLoginSheet.value = false
-                    _toastEvents.tryEmit("Selamat datang, ${profile.fullName.ifBlank { profile.username }}")
-                    val pending = pendingRestrictedPdf
-                    if (pending != null) {
-                        pendingRestrictedPdf = null
-                        openOrDownloadDocument(
-                            eprintId = pending.eprintId,
-                            itemTitle = pending.itemTitle,
-                            doc = pending.doc,
-                            pinOffline = pending.pinOffline
-                        )
-                    }
+            val result = authMutationMutex.withLock { repository.login(username, password) }
+            result.onSuccess { profile ->
+                _accountState.update { it.copy(isLoggingIn = false, profile = profile, loginError = null) }
+                _showLoginSheet.value = false
+                _toastEvents.tryEmit("Selamat datang, ${profile.fullName.ifBlank { profile.username }}")
+                val pending = pendingRestrictedPdf
+                if (pending != null) {
+                    pendingRestrictedPdf = null
+                    openOrDownloadDocument(
+                        eprintId = pending.eprintId,
+                        itemTitle = pending.itemTitle,
+                        doc = pending.doc,
+                        pinOffline = pending.pinOffline
+                    )
                 }
-                .onFailure { err ->
-                    val msg = if (err is AuthRequiredException) {
-                        "Username atau kata sandi RAMA Unimal salah."
-                    } else {
-                        err.message ?: "Gagal masuk ke RAMA Unimal."
-                    }
-                    _accountState.update { it.copy(isLoggingIn = false, loginError = msg) }
+            }.onFailure { err ->
+                val msg = if (err is AuthRequiredException) {
+                    "Username atau kata sandi RAMA Unimal salah."
+                } else {
+                    err.message ?: "Gagal masuk ke RAMA Unimal."
                 }
+                _accountState.update { it.copy(isLoggingIn = false, loginError = msg) }
+            }
         }
     }
 
     fun logout() {
-        repository.logout()
-        pendingRestrictedPdf = null
-        _toastEvents.tryEmit("Berhasil keluar. Aplikasi kini berjalan dalam Mode Tamu.")
+        loginJob?.cancel()
+        viewModelScope.launch {
+            authMutationMutex.withLock { repository.logout() }
+            pendingRestrictedPdf = null
+            _showLoginSheet.value = false
+            _accountState.update { it.copy(isLoggingIn = false) }
+            _toastEvents.tryEmit("Berhasil keluar. Aplikasi kini berjalan dalam Mode Tamu.")
+        }
     }
 
     fun loadAccountDashboard() {
         if (authState.value is AuthState.Guest) return
-        viewModelScope.launch {
+        val request = ++dashboardRequestGeneration
+        dashboardJob?.cancel()
+        dashboardJob = viewModelScope.launch {
             _accountState.update { it.copy(isLoadingDashboard = true, dashboardError = null) }
-            repository.fetchUserDashboard()
-                .onSuccess { (profile, deposits) ->
-                    _accountState.update {
-                        it.copy(
-                            isLoadingDashboard = false,
-                            profile = profile ?: it.profile,
-                            deposits = deposits
-                        )
-                    }
+            val result = repository.fetchUserDashboard()
+            if (request != dashboardRequestGeneration || authState.value is AuthState.Guest) return@launch
+            result.onSuccess { (profile, deposits) ->
+                _accountState.update {
+                    it.copy(
+                        isLoadingDashboard = false,
+                        profile = profile ?: it.profile,
+                        deposits = deposits
+                    )
                 }
-                .onFailure { err ->
-                    _accountState.update {
-                        it.copy(
-                            isLoadingDashboard = false,
-                            dashboardError = err.message ?: "Gagal memuat status unggah mandiri."
-                        )
-                    }
+            }.onFailure { err ->
+                _accountState.update {
+                    it.copy(
+                        isLoadingDashboard = false,
+                        dashboardError = err.message ?: "Gagal memuat status unggah mandiri."
+                    )
                 }
+            }
         }
     }
 

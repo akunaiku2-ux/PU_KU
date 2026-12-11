@@ -14,10 +14,39 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.channels.OverlappingFileLockException
 import javax.inject.Inject
 import javax.inject.Singleton
 
 private val Context.dataStore by preferencesDataStore(name = "rama_settings")
+
+private const val ACTIVE_DOWNLOAD_PART_WINDOW_MS = 5 * 60 * 1000L
+
+private fun File.isActiveDownloadPart(now: Long = System.currentTimeMillis()): Boolean {
+    if (!name.endsWith(".part", ignoreCase = true)) return false
+    if (now - lastModified() < ACTIVE_DOWNLOAD_PART_WINDOW_MS) return true
+
+    // Long downloads can outlive the freshness window. The downloader holds an exclusive file lock;
+    // check it before treating an older .part as stale so cache maintenance cannot unlink live data.
+    return try {
+        RandomAccessFile(this, "rw").use { file ->
+            val lock = try {
+                file.channel.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            }
+            if (lock == null) {
+                true
+            } else {
+                lock.release()
+                false
+            }
+        }
+    } catch (_: Exception) {
+        true
+    }
+}
 
 @Immutable
 data class UserSettings(
@@ -84,13 +113,20 @@ class SettingsStore @Inject constructor(
  * Pure LRU cache eviction helper for temporary PDF cache files without ever deleting pinned offline PDFs or bookmarks.
  */
 object PdfCacheEviction {
-    fun evictToLimit(cacheDir: File, maxBytes: Long): Int {
+    /**
+     * Evicts least-recently-used cache files until the limit is met. [preserve] and active download
+     * temp files are excluded so the reader/current download is not broken by cache maintenance.
+     */
+    fun evictToLimit(cacheDir: File, maxBytes: Long, preserve: File? = null): Int {
         if (!cacheDir.exists()) return 0
         val files = cacheDir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return 0
+        val preservedPath = preserve?.absolutePath
         var total = files.sumOf { it.length() }
         var removed = 0
+        val now = System.currentTimeMillis()
         for (file in files) {
             if (total <= maxBytes) break
+            if (file.absolutePath == preservedPath || file.isActiveDownloadPart(now)) continue
             val len = file.length()
             if (file.delete()) {
                 total -= len
@@ -114,7 +150,13 @@ class PdfStorageManager @Inject constructor(
         get() = File(context.filesDir, "pdfs").apply { mkdirs() }
 
     val tempCacheDir: File
-        get() = File(context.cacheDir, "pdf_cache").apply { mkdirs() }
+        get() = File(context.cacheDir, "pdf_cache").apply {
+            mkdirs()
+            val now = System.currentTimeMillis()
+            listFiles()?.filter { it.isFile && it.name.endsWith(".part", ignoreCase = true) }
+                ?.filterNot { it.isActiveDownloadPart(now) }
+                ?.forEach { it.delete() }
+        }
 
     fun offlineFileFor(eprintId: Int, docId: Int, filename: String): File {
         val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -126,13 +168,23 @@ class PdfStorageManager @Inject constructor(
         return File(tempCacheDir, "${eprintId}_${docId}_$safeName")
     }
 
-    suspend fun enforceCacheLimit(maxMb: Int) = withContext(Dispatchers.IO) {
-        PdfCacheEviction.evictToLimit(tempCacheDir, maxMb.toLong() * 1024L * 1024L)
+    suspend fun enforceCacheLimit(maxMb: Int, preserve: File? = null) = withContext(Dispatchers.IO) {
+        PdfCacheEviction.evictToLimit(
+            cacheDir = tempCacheDir,
+            maxBytes = maxMb.toLong() * 1024L * 1024L,
+            preserve = preserve
+        )
     }
 
     suspend fun clearTempCache(): Long = withContext(Dispatchers.IO) {
-        val freed = PdfCacheEviction.directorySizeBytes(tempCacheDir)
-        tempCacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        val cacheDir = tempCacheDir
+        val now = System.currentTimeMillis()
+        var freed = 0L
+        cacheDir.listFiles()?.forEach { file ->
+            if (file.isActiveDownloadPart(now)) return@forEach
+            val bytes = if (file.isDirectory) PdfCacheEviction.directorySizeBytes(file) else file.length()
+            if (file.deleteRecursively()) freed += bytes
+        }
         freed
     }
 

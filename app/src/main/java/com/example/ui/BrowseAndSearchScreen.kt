@@ -475,7 +475,8 @@ private fun PillarListContent(
                                 .fillMaxWidth()
                                 .springClick(shape = RoundedCornerShape(22.dp)) {
                                     expandedFaculty = if (isExpanded) "" else fac.slug
-                                },
+                                }
+                                .testTag("faculty_${fac.slug.trimEnd('/')}"),
                             shape = RoundedCornerShape(22.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh
                         ) {

@@ -211,6 +211,32 @@ class RamaParsersTest {
     }
 
     @Test
+    fun `search results ignore nonpositive eprint IDs`() {
+        val html = """
+            <table>
+              <tr class="ep_search_result"><td><a href="/id/eprint/0/">Invalid result</a></td></tr>
+              <tr class="ep_search_result"><td><a href="/id/eprint/99002/">Valid result</a></td></tr>
+            </table>
+        """.trimIndent()
+
+        val page = RamaParsers.parseSearchResultsHtml(html)
+
+        assertEquals(listOf(99002), page.items.map { it.eprintId })
+    }
+
+    @Test
+    fun `JSON parser rejects invalid eprint IDs and assigns unique document IDs`() {
+        val item = RamaParsers.parseSingleEprintJson(
+            """{"eprintid":99002,"documents":[{"docid":0,"pos":1,"main":"a b#1.pdf"},{"docid":1,"pos":2,"main":"second.pdf"}]}"""
+        )
+
+        assertNotNull(item)
+        assertEquals(listOf(1, 2), item!!.documents.map { it.docId })
+        assertTrue(item.documents[0].url.endsWith("/a%20b%231.pdf"))
+        assertEquals(null, RamaParsers.parseSingleEprintJson("""{"eprintid":0,"title":"Invalid"}"""))
+    }
+
+    @Test
     fun `parseSearchResultsHtml handles comma-formatted numbers cleanly`() {
         val html = """
             <html><body>

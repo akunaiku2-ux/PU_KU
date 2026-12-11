@@ -639,7 +639,7 @@ fun LoginBottomSheet(
             OrionCtaButton(
                 text = if (isLoggingIn) "Memverifikasi Akun…" else "Masuk Sekarang",
                 icon = Sym.Login,
-                enabled = username.isNotBlank() && password.isNotBlank(),
+                enabled = username.isNotBlank() && password.isNotBlank() && !isLoggingIn,
                 loading = isLoggingIn,
                 onClick = { onLogin(username, password) },
                 modifier = Modifier.testTag("submit_login_button")

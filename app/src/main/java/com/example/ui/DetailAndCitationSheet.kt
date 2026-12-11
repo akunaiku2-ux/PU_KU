@@ -94,6 +94,14 @@ fun ItemDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val displayState = if (
+        state.eprintId == eprintId ||
+        (state.eprintId == null && state.item?.eprintId == eprintId)
+    ) {
+        state
+    } else {
+        DetailUiState(isLoading = true, eprintId = eprintId)
+    }
     var showCitationSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scrolled by remember {
@@ -109,7 +117,7 @@ fun ItemDetailScreen(
                 title = {
                     Box(contentAlignment = Alignment.CenterStart) {
                         AnimatedVisibility(
-                            visible = !scrolled || state.item == null,
+                            visible = !scrolled || displayState.item == null,
                             enter = fadeIn(),
                             exit = fadeOut()
                         ) {
@@ -121,12 +129,12 @@ fun ItemDetailScreen(
                             )
                         }
                         AnimatedVisibility(
-                            visible = scrolled && state.item != null,
+                            visible = scrolled && displayState.item != null,
                             enter = fadeIn(),
                             exit = fadeOut()
                         ) {
                             Text(
-                                text = state.item?.title.orEmpty(),
+                                text = displayState.item?.title.orEmpty(),
                                 style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -140,7 +148,7 @@ fun ItemDetailScreen(
                     }
                 },
                 actions = {
-                    state.item?.let { item ->
+                    displayState.item?.let { item ->
                         IconButton(
                             onClick = { onToggleBookmark(item) },
                             modifier = Modifier.testTag("detail_bookmark_button")
@@ -170,7 +178,7 @@ fun ItemDetailScreen(
         }
     ) { innerPadding ->
         when {
-            state.isLoading -> {
+            displayState.isLoading -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -180,7 +188,7 @@ fun ItemDetailScreen(
                     ExpressiveLoadingBlock(message = "Memuat metadata & daftar dokumen…")
                 }
             }
-            state.errorMessage != null -> {
+            displayState.errorMessage != null -> {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -188,11 +196,11 @@ fun ItemDetailScreen(
                         .readableWidth()
                         .padding(16.dp)
                 ) {
-                    ErrorStateCard(message = state.errorMessage, onRetry = onRetry)
+                    ErrorStateCard(message = displayState.errorMessage, onRetry = onRetry)
                 }
             }
-            state.item != null -> {
-                val item = state.item
+            displayState.item != null -> {
+                val item = displayState.item
                 val downloadedIds = remember(downloadedDocs) { downloadedDocs.map { it.docId }.toSet() }
 
                 LazyColumn(
@@ -329,7 +337,7 @@ fun ItemDetailScreen(
                                 SegmentedGroup {
                                     item.documents.forEachIndexed { idx, doc ->
                                         val isOffline = doc.docId in downloadedIds
-                                        val isDownloading = state.activeDownloadDocId == doc.docId
+                                        val isDownloading = displayState.activeDownloadDocId == doc.docId
                                         Column {
                                             SegmentedRow(
                                                 index = idx,
@@ -367,7 +375,7 @@ fun ItemDetailScreen(
                                                 modifier = Modifier.testTag("open_doc_${doc.docId}")
                                             )
                                             if (isDownloading) {
-                                                val frac = state.downloadProgress?.fraction ?: -1f
+                                                val frac = displayState.downloadProgress?.fraction ?: -1f
                                                 if (frac >= 0f) {
                                                     LinearWavyProgressIndicator(
                                                         progress = { frac },
@@ -499,9 +507,9 @@ fun ItemDetailScreen(
         }
     }
 
-    if (showCitationSheet && state.item != null) {
+    if (showCitationSheet && displayState.item != null) {
         CitationBottomSheet(
-            item = state.item,
+            item = displayState.item,
             onCopy = { fmtLabel ->
                 onCitationCopied("Sitasi $fmtLabel disalin ke clipboard.")
             },

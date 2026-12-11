@@ -32,12 +32,16 @@ import com.example.domain.model.StatEprintEntry
 import com.example.domain.model.SubjectNode
 import com.example.domain.model.UserProfile
 import com.example.domain.model.YearBucket
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -51,6 +55,15 @@ private data class SavedDocDto(
     val isRestricted: Boolean,
     val pos: Int
 )
+
+/** Preserve coroutine cancellation instead of turning it into an ordinary Result.failure. */
+private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (error: Throwable) {
+    Result.failure(error)
+}
 
 @Singleton
 class RamaRepository @Inject constructor(
@@ -76,54 +89,60 @@ class RamaRepository @Inject constructor(
     fun observeDownloadedForItem(eprintId: Int): Flow<List<DownloadedPdfEntity>> =
         downloadedPdfDao.observeForItem(eprintId)
 
-    suspend fun fetchLatestItems(forceRefresh: Boolean = false): Result<List<EprintItem>> = runCatching {
-        val cacheKey = "latest_json"
-        if (!forceRefresh) {
-            cachedPayloadDao.get(cacheKey)?.let { cached ->
-                if (System.currentTimeMillis() - cached.updatedAt < 10 * 60_000L) {
-                    val parsed = RamaParsers.parseLatestJson(cached.payload)
-                    if (parsed.isNotEmpty()) return@runCatching parsed
+    suspend fun fetchLatestItems(forceRefresh: Boolean = false): Result<List<EprintItem>> {
+        val primary = runCatchingCancellable {
+            val cacheKey = "latest_json"
+            if (!forceRefresh) {
+                cachedPayloadDao.get(cacheKey)?.let { cached ->
+                    if (System.currentTimeMillis() - cached.updatedAt < 10 * 60_000L) {
+                        val parsed = RamaParsers.parseLatestJson(cached.payload)
+                        if (parsed.isNotEmpty()) return@runCatchingCancellable parsed
+                    }
+                }
+            }
+            val body = api.getText("${RamaApiClient.BASE_URL}/cgi/latest_tool?output=JSON")
+            val items = RamaParsers.parseLatestJson(body)
+            if (items.isNotEmpty()) {
+                cachedPayloadDao.put(CachedPayloadEntity(cacheKey, body))
+                items
+            } else {
+                // Atom XML fallback if JSON tool temporarily unavailable
+                val atom = api.getText("${RamaApiClient.BASE_URL}/cgi/latest_tool?output=Atom")
+                RamaParsers.parseAtomFeedXml(atom).map {
+                    EprintItem(eprintId = it.eprintId, title = it.title, authors = it.authors, year = it.year)
                 }
             }
         }
-        val body = api.getText("${RamaApiClient.BASE_URL}/cgi/latest_tool?output=JSON")
-        val items = RamaParsers.parseLatestJson(body)
-        if (items.isNotEmpty()) {
-            cachedPayloadDao.put(CachedPayloadEntity(cacheKey, body))
-            items
-        } else {
-            // Atom XML fallback if JSON tool temporarily unavailable
-            val atom = api.getText("${RamaApiClient.BASE_URL}/cgi/latest_tool?output=Atom")
-            RamaParsers.parseAtomFeedXml(atom).map {
-                EprintItem(eprintId = it.eprintId, title = it.title, authors = it.authors, year = it.year)
-            }
-        }
-    }.recoverCatching { err ->
-        val fallback = cachedPayloadDao.get("latest_json")?.payload?.let(RamaParsers::parseLatestJson)
-        if (!fallback.isNullOrEmpty()) fallback else throw err
+        if (primary.isSuccess) return primary
+
+        val originalError = primary.exceptionOrNull() ?: IOException("Gagal memuat koleksi terbaru.")
+        val cached = runCatchingCancellable {
+            cachedPayloadDao.get("latest_json")?.payload?.let(RamaParsers::parseLatestJson)
+        }.getOrNull()
+        return if (!cached.isNullOrEmpty()) Result.success(cached) else Result.failure(originalError)
     }
 
-    suspend fun fetchTopDownloaded(): Result<List<StatEprintEntry>> = runCatching {
+    suspend fun fetchTopDownloaded(): Result<List<StatEprintEntry>> = runCatchingCancellable {
         val html = api.getText(
             "${RamaApiClient.BASE_URL}/cgi/stats/get?datatype=downloads&range=_ALL_&top=eprint&view=Table&limit=10"
         )
         RamaParsers.parseIrStatsEprintsHtml(html)
     }
 
-    suspend fun fetchTopAuthors(): Result<List<StatAuthorEntry>> = runCatching {
+    suspend fun fetchTopAuthors(): Result<List<StatAuthorEntry>> = runCatchingCancellable {
         val html = api.getText(
             "${RamaApiClient.BASE_URL}/cgi/stats/get?datatype=downloads&range=_ALL_&top=authors&view=Table&limit=10"
         )
         RamaParsers.parseIrStatsAuthorsHtml(html)
     }
 
-    suspend fun fetchDivisionLiveCounts(): Result<Map<String, Int>> = runCatching {
+    suspend fun fetchDivisionLiveCounts(): Result<Map<String, Int>> = runCatchingCancellable {
         val html = api.getText("${RamaApiClient.BASE_URL}/view/divisions/")
         RamaParsers.parseDivisionLiveCounts(html)
     }
 
     suspend fun fetchDivisionItems(divisionSlug: String, year: String? = null): Result<List<EprintSummary>> =
-        runCatching {
+        runCatchingCancellable {
             val cleanSlug = divisionSlug.trimEnd('/')
             val url = if (year.isNullOrBlank()) {
                 "${RamaApiClient.BASE_URL}/view/divisions/$cleanSlug/"
@@ -139,10 +158,10 @@ class RamaRepository @Inject constructor(
                         departmentFilterValue = matched?.departmentFilterValue.orEmpty()
                     )
                 ).getOrThrow()
-                return@runCatching res.items
+                return@runCatchingCancellable res.items
             }
             val directItems = RamaParsers.parseViewItemsHtml(html)
-            if (directItems.isNotEmpty()) return@runCatching directItems
+            if (directItems.isNotEmpty()) return@runCatchingCancellable directItems
             val firstYear = Regex("href=[\"'](\\d{4})\\.html[\"']").find(html)?.groupValues?.getOrNull(1)
             if (firstYear != null && year.isNullOrBlank()) {
                 val yrHtml = api.getText("${RamaApiClient.BASE_URL}/view/divisions/$cleanSlug/$firstYear.html")
@@ -169,9 +188,9 @@ class RamaRepository @Inject constructor(
         program: DivisionNode,
         year: String = "",
         offset: Int = 0
-    ): Result<SearchResultPage> = runCatching {
+    ): Result<SearchResultPage> = runCatchingCancellable {
         if (program.departmentFilterValue.isNotBlank()) {
-            return@runCatching search(
+            return@runCatchingCancellable search(
                 SearchQuery(
                     year = year,
                     departmentFilterValue = program.departmentFilterValue,
@@ -191,7 +210,7 @@ class RamaRepository @Inject constructor(
         )
     }
 
-    suspend fun fetchYears(): Result<List<YearBucket>> = runCatching {
+    suspend fun fetchYears(): Result<List<YearBucket>> = runCatchingCancellable {
         val html = api.getText("${RamaApiClient.BASE_URL}/view/year/")
         RamaParsers.parseYearsHtml(html)
     }
@@ -201,13 +220,13 @@ class RamaRepository @Inject constructor(
      * If /view/year/<year>.html triggers EPrints max_items (2000) or offset > 0,
      * transparently switches to paginated Advanced Search API.
      */
-    suspend fun fetchItemsByYear(year: String, offset: Int = 0): Result<SearchResultPage> = runCatching {
+    suspend fun fetchItemsByYear(year: String, offset: Int = 0): Result<SearchResultPage> = runCatchingCancellable {
         if (offset == 0) {
             val viewHtml = api.getText("${RamaApiClient.BASE_URL}/view/year/$year.html")
             if (!RamaParsers.isMaxItemsLimitError(viewHtml)) {
                 val items = RamaParsers.parseViewItemsHtml(viewHtml)
                 if (items.isNotEmpty()) {
-                    return@runCatching SearchResultPage(
+                    return@runCatchingCancellable SearchResultPage(
                         items = items,
                         totalCount = items.size,
                         startIndex = 1,
@@ -228,12 +247,12 @@ class RamaRepository @Inject constructor(
         bypassed.copy(usedBypass2000 = true)
     }
 
-    suspend fun fetchSubjects(): Result<List<SubjectNode>> = runCatching {
+    suspend fun fetchSubjects(): Result<List<SubjectNode>> = runCatchingCancellable {
         val html = api.getText("${RamaApiClient.BASE_URL}/view/subjects/")
         RamaParsers.parseSubjectsHtml(html)
     }
 
-    suspend fun fetchSubjectPage(node: SubjectNode, offset: Int = 0): Result<SearchResultPage> = runCatching {
+    suspend fun fetchSubjectPage(node: SubjectNode, offset: Int = 0): Result<SearchResultPage> = runCatchingCancellable {
         // Use paginated Advanced Search `subjects=` directly when large, parent category, or paging
         if (offset > 0 || node.count > 200 || !node.isChild) {
             val res = search(
@@ -243,14 +262,14 @@ class RamaRepository @Inject constructor(
                     offset = offset
                 )
             ).getOrThrow()
-            return@runCatching res.copy(usedBypass2000 = node.count > 2000)
+            return@runCatchingCancellable res.copy(usedBypass2000 = node.count > 2000)
         }
         val url = if (node.href.startsWith("http")) node.href else "${RamaApiClient.BASE_URL}/view/subjects/${node.href}"
         val html = api.getText(url)
         if (!RamaParsers.isMaxItemsLimitError(html)) {
             val items = RamaParsers.parseViewItemsHtml(html)
             if (items.isNotEmpty()) {
-                return@runCatching SearchResultPage(
+                return@runCatchingCancellable SearchResultPage(
                     items = items,
                     totalCount = items.size,
                     startIndex = 1,
@@ -269,30 +288,30 @@ class RamaRepository @Inject constructor(
         ).getOrThrow().copy(usedBypass2000 = node.count > 2000)
     }
 
-    suspend fun fetchSubjectItems(href: String): Result<List<EprintSummary>> = runCatching {
+    suspend fun fetchSubjectItems(href: String): Result<List<EprintSummary>> = runCatchingCancellable {
         val url = if (href.startsWith("http")) href else "${RamaApiClient.BASE_URL}/view/subjects/$href"
         val html = api.getText(url)
         if (RamaParsers.isMaxItemsLimitError(html)) {
             val code = href.removeSuffix(".html")
-            return@runCatching search(SearchQuery(subjectCode = code)).getOrThrow().items
+            return@runCatchingCancellable search(SearchQuery(subjectCode = code)).getOrThrow().items
         }
         RamaParsers.parseViewItemsHtml(html)
     }
 
     suspend fun fetchCreators(indexHref: String = ""): Result<Pair<List<Pair<String, String>>, List<AuthorEntry>>> =
-        runCatching {
+        runCatchingCancellable {
             val clean = if (indexHref == "index.A.html") "" else indexHref
             val html = api.getText("${RamaApiClient.BASE_URL}/view/creators/$clean")
             RamaParsers.parseCreatorsHtml(html)
         }
 
-    suspend fun fetchCreatorItems(href: String): Result<List<EprintSummary>> = runCatching {
+    suspend fun fetchCreatorItems(href: String): Result<List<EprintSummary>> = runCatchingCancellable {
         val url = if (href.startsWith("http")) href else "${RamaApiClient.BASE_URL}/view/creators/$href"
         val html = api.getText(url)
         RamaParsers.parseViewItemsHtml(html)
     }
 
-    suspend fun search(query: SearchQuery): Result<SearchResultPage> = runCatching {
+    suspend fun search(query: SearchQuery): Result<SearchResultPage> = runCatchingCancellable {
         val hasAdvancedCriteria = query.title.isNotBlank() ||
             query.author.isNotBlank() ||
             query.abstractText.isNotBlank() ||
@@ -340,34 +359,38 @@ class RamaRepository @Inject constructor(
         RamaParsers.parseSearchResultsHtml(html, offset = query.offset, usedBypass2000 = bypass)
     }
 
-    suspend fun fetchItemDetail(eprintId: Int): Result<EprintItem> = runCatching {
-        // Primary: official fast JSON export endpoint
-        val jsonResult = runCatching {
-            val jsonText = api.getText("${RamaApiClient.BASE_URL}/cgi/export/eprint/$eprintId/JSON/rama-eprint-$eprintId.js")
-            RamaParsers.parseSingleEprintJson(jsonText)
-        }.getOrNull()
+    suspend fun fetchItemDetail(eprintId: Int): Result<EprintItem> {
+        val remote = runCatchingCancellable {
+            // Primary: official fast JSON export endpoint
+            val jsonResult = runCatchingCancellable {
+                val jsonText = api.getText("${RamaApiClient.BASE_URL}/cgi/export/eprint/$eprintId/JSON/rama-eprint-$eprintId.js")
+                RamaParsers.parseSingleEprintJson(jsonText)
+            }.getOrNull()
 
-        if (jsonResult != null) return@runCatching jsonResult
+            if (jsonResult != null) return@runCatchingCancellable jsonResult
 
-        // Fallback 1: Public HTML detail page parser
-        val publicHtmlResult = runCatching {
-            val html = api.getText("${RamaApiClient.BASE_URL}/id/eprint/$eprintId/")
-            RamaParsers.parseItemHtml(html, eprintId)
-        }.getOrNull()
-        if (publicHtmlResult != null && publicHtmlResult.title.isNotBlank()) {
-            return@runCatching publicHtmlResult
+            // Fallback 1: Public HTML detail page parser
+            val publicHtmlResult = runCatchingCancellable {
+                val html = api.getText("${RamaApiClient.BASE_URL}/id/eprint/$eprintId/")
+                RamaParsers.parseItemHtml(html, eprintId)
+            }.getOrNull()
+            if (publicHtmlResult != null && publicHtmlResult.title.isNotBlank()) {
+                return@runCatchingCancellable publicHtmlResult
+            }
+
+            // Fallback 2 (Read-Only GET): Authenticated deposit view for Inbox/Under Review/Draft items
+            if (authState.value is AuthState.Authenticated) {
+                val depositHtml = api.getText("${RamaApiClient.BASE_URL}/cgi/users/home?screen=EPrint::View&eprintid=$eprintId")
+                return@runCatchingCancellable RamaParsers.parseItemHtml(depositHtml, eprintId)
+            }
+
+            error("Detail karya #$eprintId tidak tersedia atau belum dipublikasikan.")
         }
+        if (remote.isSuccess) return remote
 
-        // Fallback 2 (Read-Only GET): Authenticated deposit view for Inbox/Under Review/Draft items
-        if (authState.value is AuthState.Authenticated) {
-            val depositHtml = api.getText("${RamaApiClient.BASE_URL}/cgi/users/home?screen=EPrint::View&eprintid=$eprintId")
-            return@runCatching RamaParsers.parseItemHtml(depositHtml, eprintId)
-        }
-
-        error("Detail karya #$eprintId tidak tersedia atau belum dipublikasikan.")
-    }.recoverCatching { err ->
-        val saved = bookmarkDao.getById(eprintId)
-        if (saved != null) saved.toDomain() else throw err
+        val error = remote.exceptionOrNull() ?: IOException("Detail karya #$eprintId tidak tersedia.")
+        val saved = runCatchingCancellable { bookmarkDao.getById(eprintId) }.getOrNull()
+        return if (saved != null) Result.success(saved.toDomain()) else Result.failure(error)
     }
 
     suspend fun toggleBookmark(item: EprintItem): Boolean {
@@ -476,55 +499,66 @@ class RamaRepository @Inject constructor(
         pinOffline: Boolean,
         isGuide: Boolean = false,
         onProgress: (DownloadProgress) -> Unit = {}
-    ): Result<File> = runCatching {
-        val docKey = "${eprintId}_${doc.docId}"
-        val savedEntity = downloadedPdfDao.getByKey(docKey)
-        if (savedEntity != null) {
-            val savedFile = File(savedEntity.localPath)
-            if (savedFile.exists() && savedFile.length() > 0L) {
-                downloadedPdfDao.touchOpened(docKey)
-                return@runCatching savedFile
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val docKey = "${eprintId}_${doc.docId}"
+            val savedEntity = downloadedPdfDao.getByKey(docKey)
+            if (savedEntity != null) {
+                val savedFile = File(savedEntity.localPath)
+                if (api.hasPdfHeader(savedFile)) {
+                    downloadedPdfDao.touchOpened(docKey)
+                    return@runCatchingCancellable savedFile
+                }
+                // Remove stale library records so a deleted/missing local file cannot keep appearing
+                // as an offline document after a fresh temporary download.
+                downloadedPdfDao.deleteByKey(docKey)
+                if (savedFile.exists()) savedFile.delete()
             }
-        }
 
-        val targetFile = if (pinOffline) {
-            pdfStorage.offlineFileFor(eprintId, doc.docId, doc.filename)
-        } else {
-            pdfStorage.tempCacheFileFor(eprintId, doc.docId, doc.filename)
-        }
+            val targetFile = if (pinOffline) {
+                pdfStorage.offlineFileFor(eprintId, doc.docId, doc.filename)
+            } else {
+                pdfStorage.tempCacheFileFor(eprintId, doc.docId, doc.filename)
+            }
 
-        if (targetFile.exists() && targetFile.length() > 0L && !pinOffline) {
-            targetFile.setLastModified(System.currentTimeMillis())
-            return@runCatching targetFile
-        }
+            if (!pinOffline && api.hasPdfHeader(targetFile)) {
+                targetFile.setLastModified(System.currentTimeMillis())
+                return@runCatchingCancellable targetFile
+            }
 
-        api.downloadPdfToFile(doc.url, targetFile, onProgress)
+            api.downloadPdfToFile(doc.url, targetFile, onProgress)
 
-        if (pinOffline) {
-            downloadedPdfDao.upsert(
-                DownloadedPdfEntity(
-                    docKey = docKey,
-                    eprintId = eprintId,
-                    docId = doc.docId,
-                    itemTitle = itemTitle,
-                    filename = doc.filename,
-                    localPath = targetFile.absolutePath,
-                    filesizeBytes = targetFile.length(),
-                    isRestricted = doc.isRestricted,
-                    isGuide = isGuide
+            if (pinOffline) {
+                downloadedPdfDao.upsert(
+                    DownloadedPdfEntity(
+                        docKey = docKey,
+                        eprintId = eprintId,
+                        docId = doc.docId,
+                        itemTitle = itemTitle,
+                        filename = doc.filename,
+                        localPath = targetFile.absolutePath,
+                        filesizeBytes = targetFile.length(),
+                        isRestricted = doc.isRestricted,
+                        isGuide = isGuide
+                    )
                 )
-            )
-        } else {
-            val maxMb = settingsStore.settingsFlow.first().maxPdfCacheMb
-            pdfStorage.enforceCacheLimit(maxMb)
-        }
+            } else {
+                val maxMb = settingsStore.settingsFlow.first().maxPdfCacheMb
+                pdfStorage.enforceCacheLimit(maxMb, preserve = targetFile)
+            }
 
-        targetFile
+            targetFile
+        }
     }
 
-    suspend fun deleteOfflinePdf(entity: DownloadedPdfEntity) {
-        runCatching { File(entity.localPath).delete() }
-        downloadedPdfDao.deleteByKey(entity.docKey)
+    suspend fun deleteOfflinePdf(entity: DownloadedPdfEntity): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            val file = File(entity.localPath)
+            if (file.exists() && !file.delete()) {
+                throw IOException("Tidak dapat menghapus berkas ${entity.filename} dari penyimpanan.")
+            }
+            downloadedPdfDao.deleteByKey(entity.docKey)
+        }
     }
 
     suspend fun pinLocalPdfOffline(
@@ -535,7 +569,7 @@ class RamaRepository @Inject constructor(
         currentPath: String,
         isRestricted: Boolean = false
     ): Result<File> = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        runCatching {
+        runCatchingCancellable {
             val source = File(currentPath)
             require(source.exists() && source.length() > 0L) { "Berkas PDF sumber tidak ditemukan." }
             val dest = pdfStorage.offlineFileFor(eprintId, docId, filename)
@@ -560,7 +594,7 @@ class RamaRepository @Inject constructor(
         }
     }
 
-    suspend fun login(username: String, password: String): Result<UserProfile> = runCatching {
+    suspend fun login(username: String, password: String): Result<UserProfile> = runCatchingCancellable {
         val cleanUser = username.trim()
         require(cleanUser.isNotBlank() && password.isNotBlank()) {
             "Username dan kata sandi wajib diisi."
@@ -569,19 +603,21 @@ class RamaRepository @Inject constructor(
         val profile = RamaParsers.parseUserProfileHtml(profileHtml).let {
             if (it.username.isBlank()) it.copy(username = cleanUser, fullName = it.fullName.ifBlank { cleanUser }) else it
         }
-        credentialStore.saveCredentials(cleanUser, password, profile)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            credentialStore.saveCredentials(cleanUser, password, profile)
+        }
         profile
     }
 
-    fun logout() {
+    suspend fun logout() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         api.cookieJar.clear()
         credentialStore.clear()
     }
 
-    suspend fun fetchUserDashboard(): Result<Pair<UserProfile?, List<DepositItem>>> = runCatching {
+    suspend fun fetchUserDashboard(): Result<Pair<UserProfile?, List<DepositItem>>> = runCatchingCancellable {
         val depositsHtml = api.getText("${RamaApiClient.BASE_URL}/cgi/users/home")
         val deposits = RamaParsers.parseManageDepositsHtml(depositsHtml)
-        val profileHtml = runCatching {
+        val profileHtml = runCatchingCancellable {
             api.getText("${RamaApiClient.BASE_URL}/cgi/users/home?screen=User::View")
         }.getOrNull()
         val profile = profileHtml?.let { RamaParsers.parseUserProfileHtml(it) }
@@ -592,7 +628,7 @@ class RamaRepository @Inject constructor(
     }
 
     private fun BookmarkEntity.toDomain(): EprintItem {
-        val docs = runCatching {
+        val docs = runCatchingCancellable {
             json.decodeFromString<List<SavedDocDto>>(documentsJson).map {
                 EprintDocument(
                     docId = it.docId,
