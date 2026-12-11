@@ -18,10 +18,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -40,7 +40,24 @@ jobs:
           -validity 10000 -dname "CN=Android Debug,O=Android,C=US" -noprompt
 
       - name: Run unit tests and assemble debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+        id: gradle
+        continue-on-error: true
+        run: |
+          set +e
+          ./gradlew testDebugUnitTest assembleDebug --stacktrace --console=plain 2>&1 | tee gradle-ci.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Publish Gradle failure details to the check
+        if: steps.gradle.outcome == 'failure'
+        run: |
+          echo "### Gradle failure details" >> "$GITHUB_STEP_SUMMARY"
+          tail -n 100 gradle-ci.log >> "$GITHUB_STEP_SUMMARY"
+          detail="$(tail -n 30 gradle-ci.log | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')"
+          echo "::error title=Gradle failure::$detail"
+
+      - name: Fail job when build or tests fail
+        if: steps.gradle.outcome == 'failure'
+        run: exit 1
 
       - name: Upload installable debug APK
         uses: actions/upload-artifact@v4
